@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
@@ -10,7 +10,7 @@ import type { Schema } from '../src/finish/notion.ts';
 import { decideFinish } from '../src/finish/queue.ts';
 import { finishReadiness, shortSkipped } from '../src/finish/ready.ts';
 import type { FinishEntry } from '../src/finish/queue.ts';
-import { rebaseOntoBase, worktreeDir } from '../src/finish/rebase.ts';
+import { deleteLocalBranch, rebaseOntoBase, syncLocalBranch, worktreeDir } from '../src/finish/rebase.ts';
 import { describeCard, mergeCommitTitle } from '../src/commands/finish.ts';
 import { terminalScript } from '../src/commands/terminal.ts';
 import { renderMenu } from '../src/swiftbar.ts';
@@ -245,6 +245,49 @@ describe('rebaseOntoBase', () => {
 		const done = await rebaseOntoBase(clone, target, { dryRun: false });
 		assert.equal(done.kind, 'pushed');
 		execFileSync('git', ['-C', origin, 'merge-base', '--is-ancestor', 'develop', 'feature/clash']);
+	});
+
+	it('moves the local branch to the rebased head, also when it is checked out', async () => {
+		const oid = branch('feature/local', 'f.txt', 'x');
+		advanceBase('g.txt', 'y');
+		const result = await rebaseOntoBase(clone, { repo: 'acme/api', number: 5, baseRef: 'develop', headRef: 'feature/local', headOid: oid }, { dryRun: false });
+		assert.equal(result.kind, 'pushed');
+		const pushed = result.kind === 'pushed' ? result.headOid : '';
+		assert.deepEqual(await syncLocalBranch(clone, 'feature/local', oid, pushed), { kind: 'moved', from: oid, to: pushed, worktree: null });
+		assert.equal(git(clone, 'rev-parse', 'feature/local'), pushed);
+
+		const oid2 = branch('feature/out', 'h.txt', 'x');
+		advanceBase('i.txt', 'y');
+		git(clone, 'switch', '-q', 'feature/out');
+		const second = await rebaseOntoBase(clone, { repo: 'acme/api', number: 6, baseRef: 'develop', headRef: 'feature/out', headOid: oid2 }, { dryRun: false });
+		const pushed2 = second.kind === 'pushed' ? second.headOid : '';
+		assert.equal((await syncLocalBranch(clone, 'feature/out', oid2, pushed2)).kind, 'moved');
+		assert.equal(git(clone, 'rev-parse', 'HEAD'), pushed2, 'the checked-out branch follows');
+		assert.equal(git(clone, 'status', '--porcelain'), '');
+
+		assert.equal((await syncLocalBranch(clone, 'feature/missing', oid2, pushed2)).kind, 'none');
+	});
+
+	it('leaves a local branch with unpushed commits alone', async () => {
+		const oid = branch('feature/ahead', 'j.txt', 'x');
+		git(clone, 'switch', '-q', 'feature/ahead');
+		commit(clone, 'j.txt', 'local only');
+		const tip = git(clone, 'rev-parse', 'HEAD');
+		git(clone, 'switch', '-q', '--detach');
+		assert.deepEqual(await syncLocalBranch(clone, 'feature/ahead', oid, 'f'.repeat(40)), { kind: 'diverged', tip });
+		assert.deepEqual(await deleteLocalBranch(clone, 'feature/ahead', 'develop', oid), { kind: 'diverged', tip });
+		assert.equal(git(clone, 'rev-parse', 'feature/ahead'), tip);
+	});
+
+	it('deletes the merged local branch, switching off it first', async () => {
+		const oid = branch('feature/done', 'k.txt', 'x');
+		git(clone, 'switch', '-q', 'feature/done');
+		const deleted = await deleteLocalBranch(clone, 'feature/done', 'develop', oid);
+		assert.equal(deleted.kind === 'deleted' && realpathSync(deleted.switchedIn ?? ''), realpathSync(clone));
+		assert.equal(git(clone, 'branch', '--show-current'), 'develop');
+		assert.equal(git(clone, 'branch', '--list', 'feature/done'), '');
+		assert.equal(git(clone, 'branch', '-r', '--list', 'origin/feature/done'), '');
+		git(clone, 'switch', '-q', '--detach');
 	});
 });
 

@@ -123,3 +123,77 @@ export async function rebaseOntoBase(clone: string, target: RebaseTarget, option
 	await removeWorktree(clone, dir);
 	return { kind: 'pushed', headOid: pushed, from: target.headOid };
 }
+
+/** The worktree (the clone itself or a linked one) that has `branch` checked out, or null. */
+async function checkedOutIn(clone: string, branch: string): Promise<string | null> {
+	let path: string | null = null;
+	for (const line of (await git(clone, ['worktree', 'list', '--porcelain'])).split('\n')) {
+		if (line.startsWith('worktree ')) path = line.slice('worktree '.length);
+		else if (line === `branch refs/heads/${branch}`) return path;
+	}
+	return null;
+}
+
+const localTip = (clone: string, branch: string): Promise<string | null> =>
+	git(clone, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]).then((oid) => oid || null, () => null);
+
+export type LocalSync =
+	| { kind: 'none' }
+	| { kind: 'up_to_date' }
+	| { kind: 'moved'; from: string; to: string; worktree: string | null }
+	/** The local branch has commits that were not on origin; it is left alone. */
+	| { kind: 'diverged'; tip: string }
+	/** Checked out with local changes that the move would overwrite. */
+	| { kind: 'blocked'; worktree: string; why: string };
+
+/**
+ * Moves the clone's own `branch` to `to` after it was rebased and pushed from `from`,
+ * so the local branch matches origin. Only when the local branch has nothing that
+ * `from` lacks; when it is checked out, `git reset --keep` keeps uncommitted changes.
+ */
+export async function syncLocalBranch(clone: string, branch: string, from: string, to: string): Promise<LocalSync> {
+	const tip = await localTip(clone, branch);
+	if (!tip) return { kind: 'none' };
+	if (tip === to) return { kind: 'up_to_date' };
+	if (!(await succeeds(clone, ['merge-base', '--is-ancestor', tip, from]))) return { kind: 'diverged', tip };
+	const worktree = await checkedOutIn(clone, branch);
+	if (worktree) {
+		try {
+			await git(worktree, ['reset', '--quiet', '--keep', to]);
+		} catch (error) {
+			return { kind: 'blocked', worktree, why: (error as Error).message.split('\n')[0] };
+		}
+	} else {
+		await git(clone, ['update-ref', '-m', 'gh wpr finish: rebased onto base', `refs/heads/${branch}`, to, tip]);
+	}
+	return { kind: 'moved', from: tip, to, worktree };
+}
+
+export type LocalDelete =
+	| { kind: 'none' }
+	| { kind: 'deleted'; switchedIn: string | null }
+	| { kind: 'diverged'; tip: string }
+	| { kind: 'blocked'; worktree: string; why: string };
+
+/**
+ * Deletes the clone's own `branch` once it is merged, when it has nothing beyond the
+ * merged head. Where it is checked out, that worktree switches to `baseRef` first.
+ * Also drops `origin/<branch>`, since the branch is gone from origin.
+ */
+export async function deleteLocalBranch(clone: string, branch: string, baseRef: string, mergedOid: string): Promise<LocalDelete> {
+	await git(clone, ['update-ref', '-d', `refs/remotes/origin/${branch}`]).catch(() => undefined);
+	const tip = await localTip(clone, branch);
+	if (!tip) return { kind: 'none' };
+	if (!(await succeeds(clone, ['merge-base', '--is-ancestor', tip, mergedOid]))) return { kind: 'diverged', tip };
+	const worktree = await checkedOutIn(clone, branch);
+	if (worktree) {
+		try {
+			await git(clone, ['fetch', '--quiet', 'origin', `+refs/heads/${baseRef}:refs/remotes/origin/${baseRef}`]).catch(() => undefined);
+			await git(worktree, ['switch', '--quiet', baseRef]);
+		} catch (error) {
+			return { kind: 'blocked', worktree, why: (error as Error).message.split('\n')[0] };
+		}
+	}
+	await git(clone, ['branch', '--quiet', '-D', branch]);
+	return { kind: 'deleted', switchedIn: worktree };
+}

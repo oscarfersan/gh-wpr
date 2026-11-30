@@ -157,13 +157,17 @@ changes, or a draft, always blocks it.
 1. **Rebase** the branch onto its base in a temporary worktree of your clone (`localPaths`), so your
    working copy is not touched, and push it with `--force-with-lease`. If someone pushed to the branch
    after the approvals, nothing is pushed. If the branch is already on top of its base, nothing is pushed.
+   Your local branch of the same name then moves to the pushed commit too (with `git reset --keep` where
+   it is checked out, so uncommitted changes stay), unless it has commits that were not on origin.
 2. **On conflicts** it stops and keeps the worktree with the rebase in progress, and nothing is pushed.
    Resolve them there and run `git rebase --continue`, or let Claude Code do it with
    `gh wpr finish <pr> --claude`. Then run `gh wpr finish <pr>` again to push.
 3. **Wait for CI** on the new commit. The PR is queued on your machine, and every refresh of the menu
    bar (or `gh wpr tick`) checks it. A failed CI, a new push or a conflict cancels it, with a notification.
 4. **Merge** with `finish.mergeMethod` (`merge`, `squash` or `rebase`) and delete the branch
-   (`finish.deleteBranch`). With `merge`, the merge commit reads like a local `git merge`:
+   (`finish.deleteBranch`) on origin and in your clone: where the local branch is checked out, that
+   working copy switches to the base branch first. A local branch with commits that were not merged
+   is kept. With `merge`, the merge commit reads like a local `git merge`:
    `Merge branch 'feature/x' into development`, with no body (and no ` into …` for master or main).
 5. **Update the cards**, if `tracker` is set: every card whose PR property links to the PR (one PR can
    close several cards) gets the status for the PR's base branch and the merge commit. When no card

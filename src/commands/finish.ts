@@ -6,7 +6,8 @@ import { decideFinish, readFinishQueue, upsertFinish, writeFinishQueue } from '.
 import type { FinishEntry } from '../finish/queue.ts';
 import { KEYCHAIN, notionToken, TOKEN_ENV, updateCard } from '../finish/notion.ts';
 import type { CardResult } from '../finish/notion.ts';
-import { rebaseOntoBase } from '../finish/rebase.ts';
+import { deleteLocalBranch, rebaseOntoBase, syncLocalBranch } from '../finish/rebase.ts';
+import type { LocalDelete, LocalSync } from '../finish/rebase.ts';
 import { color } from '../format.ts';
 import { gh } from '../github.ts';
 import type { Notice } from '../notify.ts';
@@ -65,7 +66,34 @@ export function mergeCommitTitle(entry: { headRef: string; baseRef: string }): s
 	return `Merge branch '${entry.headRef}'${into}`;
 }
 
-/** Merges a queued PR, deletes its branch and updates its card. */
+export function describeLocalSync(result: LocalSync, branch: string): string | null {
+	switch (result.kind) {
+		case 'none':
+		case 'up_to_date':
+			return null;
+		case 'moved':
+			return `${color.green('✓')} Moved the local ${branch} to ${short(result.to)}${result.worktree ? ` (checked out in ${result.worktree})` : ''}`;
+		case 'diverged':
+			return `${color.yellow('!')} The local ${branch} (${short(result.tip)}) has commits that are not on origin; left as it is`;
+		case 'blocked':
+			return `${color.yellow('!')} Could not move the local ${branch} in ${result.worktree}: ${result.why}`;
+	}
+}
+
+export function describeLocalDelete(result: LocalDelete, branch: string): string | null {
+	switch (result.kind) {
+		case 'none':
+			return null;
+		case 'deleted':
+			return `${color.green('✓')} Deleted the local ${branch}${result.switchedIn ? ` (switched ${result.switchedIn} to the base branch)` : ''}`;
+		case 'diverged':
+			return `${color.yellow('!')} Kept the local ${branch} (${short(result.tip)}): it has commits that were not merged`;
+		case 'blocked':
+			return `${color.yellow('!')} Kept the local ${branch}: could not switch ${result.worktree} off it: ${result.why}`;
+	}
+}
+
+/** Merges a queued PR, deletes its branch (on origin and in the local clone) and updates its card. */
 async function mergeEntry(config: Config, entry: FinishEntry, dryRun: boolean): Promise<{ lines: string[]; commit: string | null }> {
 	const lines: string[] = [];
 	if (dryRun) {
@@ -85,6 +113,15 @@ async function mergeEntry(config: Config, entry: FinishEntry, dryRun: boolean): 
 			lines.push(`${color.green('✓')} Deleted ${entry.headRef}`);
 		} catch (error) {
 			lines.push(`${color.yellow('!')} Could not delete ${entry.headRef}: ${(error as Error).message.split('\n')[0]}`);
+		}
+		const clone = cloneFor(config, entry.repo);
+		if (clone) {
+			try {
+				const local = describeLocalDelete(await deleteLocalBranch(clone, entry.headRef, entry.baseRef, entry.headOid), entry.headRef);
+				if (local) lines.push(local);
+			} catch (error) {
+				lines.push(`${color.yellow('!')} Could not delete the local ${entry.headRef}: ${(error as Error).message.split('\n')[0]}`);
+			}
 		}
 	}
 	lines.push(await cardStep(config, entry, commit, false));
@@ -199,6 +236,15 @@ export async function finish(config: Config, target: string, repo: string | unde
 			headOid = rebase.headOid;
 			pushed = true;
 			break;
+	}
+
+	if (!options.dryRun) {
+		try {
+			const local = describeLocalSync(await syncLocalBranch(clone, pr.headRef, pr.headOid, headOid), pr.headRef);
+			if (local) console.log(local);
+		} catch (error) {
+			console.log(`${color.yellow('!')} Could not update the local ${pr.headRef}: ${(error as Error).message.split('\n')[0]}`);
+		}
 	}
 
 	const entry: FinishEntry = {
