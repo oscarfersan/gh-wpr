@@ -1,6 +1,7 @@
 import { ai } from './commands/ai.ts';
 import { claude } from './commands/claude.ts';
 import { doctor } from './commands/doctor.ts';
+import { edit } from './commands/edit.ts';
 import { auth, finish, FinishError } from './commands/finish.ts';
 import { init } from './commands/init.ts';
 import { nudge, open } from './commands/nudge.ts';
@@ -23,6 +24,8 @@ Usage
   gh wpr ai --mine [--dry-run]                 Same, for every PR of yours that needs it
   gh wpr tick [--dry-run] [--quiet]            Post queued requests that are due
   gh wpr nudge <pr> [--dry-run]                Ask your teammate to review again ("nudge.mode" in the config)
+  gh wpr edit <pr> --codex-optional|--codex-required [--dry-run]
+                                               Add or remove the label that says Codex review is not needed
   gh wpr open <pr>                             Open the PR in the browser
   gh wpr claude <pr>                           Start Claude Code in the repo with a prompt about the PR
   gh wpr finish <pr> [--dry-run] [--claude]    Rebase an approved PR, merge it when CI passes, update its card
@@ -73,6 +76,7 @@ const KNOWN: Record<string, string[]> = {
 	tick: ['dry-run', 'quiet'],
 	nudge: ['dry-run', 'repo'],
 	open: ['repo'],
+	edit: ['repo', 'codex-optional', 'codex-required', 'dry-run'],
 	claude: ['repo'],
 	swiftbar: ['dir'],
 	init: ['repo', 'team', 'ignore-check', 'yes', 'force'],
@@ -143,6 +147,13 @@ async function main(argv: string[]): Promise<number> {
 			if (!args[0]) throw new UsageError('Which PR? Usage: gh wpr open <pr>');
 			await open(config, args[0], one('repo'));
 			return 0;
+		case 'edit': {
+			if (!args[0]) throw new UsageError('Which PR? Usage: gh wpr edit <pr> --codex-optional|--codex-required');
+			if (has('codex-optional') === has('codex-required')) {
+				throw new UsageError('Pass one of --codex-optional (add the label) or --codex-required (remove it)');
+			}
+			return edit(config, args[0], one('repo'), { codexOptional: has('codex-optional'), dryRun: has('dry-run') });
+		}
 		case 'finish':
 			if (!args[0]) throw new UsageError('Which PR? Usage: gh wpr finish <pr>');
 			return finish(config, args[0], one('repo'), { dryRun: has('dry-run'), claude: has('claude') });

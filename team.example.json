@@ -17,7 +17,8 @@
 	"labels": {
 		"needsReview": "needs-review",
 		"needsAuthor": "needs-author-action",
-		"approved": "approved"
+		"approved": "approved",
+		"codexOptional": "codex_review:disabled"
 	},
 	"finish": {
 		"mergeMethod": "merge",
