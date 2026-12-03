@@ -116,6 +116,8 @@ gh wpr ai 123 --dry-run        Show what it would post
 gh wpr ai --mine               Do it for every PR of yours that needs it
 gh wpr tick                    Post queued requests that are due
 gh wpr nudge 123               Ask your teammate to review again (see "Asking for a review")
+gh wpr edit 123 --codex-optional  Label the PR so the team knows Codex review is not needed
+gh wpr edit 123 --codex-required  Remove that label
 gh wpr open 123                Open the PR in the browser
 gh wpr claude 123              Start Claude Code in the repo with a prompt about the PR
 gh wpr finish 123              Rebase an approved PR, merge it when CI passes, update its card
@@ -269,6 +271,12 @@ project skill works too, e.g. `"prompt": "/triage-pr-comments {url}"`.
 If your repository has a triage bot that labels PRs `needs-review`, `needs-author-action` or `approved`,
 `gh wpr` uses those labels to decide whose turn it is. Without them it falls back to review requests
 and open review threads. Label names are configurable.
+
+`labels.codexOptional` (`codex_review:disabled` by default) marks a PR where the team agreed a
+Codex review is not needed. Set it from the menu (**Edit PR**) or with `gh wpr edit <pr>
+--codex-optional`, and remove it with `--codex-required`. It is only for visibility: the menu shows
+it under the PR, Codex can still be requested and its verdict counts as before. The label must exist
+in the repository. Set `"codexOptional": ""` to hide the option.
 
 ## Development
 

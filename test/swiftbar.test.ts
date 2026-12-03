@@ -166,6 +166,29 @@ describe('review buttons', () => {
 	});
 });
 
+describe('edit PR', () => {
+	it('offers to add the Codex-not-needed label', () => {
+		const out = renderMenu([mineNeedsCodex()], ctx);
+		assert.match(out, /--Edit PR \| sfimage=square\.and\.pencil/);
+		assert.match(out, /----Codex review not needed \(add codex_review:disabled\) \| .*param1="edit" .*param3="--codex-optional"/);
+		assert.doesNotMatch(out, /--Codex review not needed \(codex_review:disabled\)/);
+	});
+
+	it('shows the label and offers to remove it, without hiding the Codex request', () => {
+		const a = assess(makePr({ checkRuns: [check()], comments: [codexSummary(OLD, 'completed', 90)], labels: ['Codex_Review:Disabled'] }), config, 'alice', NOW);
+		const out = renderMenu([a], ctx);
+		assert.match(out, /--Codex review not needed \(codex_review:disabled\) \| size=12/);
+		assert.match(out, /----Codex review is needed again \(remove codex_review:disabled\) \| .*param3="--codex-required"/);
+		assert.match(out, /Codex/);
+		assert.equal(a.codex.kind, assess(makePr({ checkRuns: [check()], comments: [codexSummary(OLD, 'completed', 90)] }), config, 'alice', NOW).codex.kind);
+	});
+
+	it('hides the edit menu when the label is turned off', () => {
+		const off = parseConfig({ repos: ['acme/api'], labels: { codexOptional: '' } });
+		assert.doesNotMatch(renderMenu([mineNeedsCodex()], { ...ctx, config: off }), /Edit PR/);
+	});
+});
+
 describe('notices', () => {
 	it('stays quiet on the first refresh', () => {
 		assert.deepEqual(notices(null, [reviewForBob()], 'alice', config), []);

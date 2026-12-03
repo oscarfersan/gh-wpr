@@ -2,6 +2,7 @@ import type { Approval } from './bots/approval.ts';
 import { describeSkipped, finishReadiness, shortSkipped } from './finish/ready.ts';
 import type { CodeRabbitState } from './bots/coderabbit.ts';
 import type { CodexState } from './bots/codex.ts';
+import { codexMarkedOptional } from './commands/edit.ts';
 import { nudgeTargets } from './commands/nudge.ts';
 import { GROUP_TITLE } from './format.ts';
 import type { Config } from './config.ts';
@@ -136,6 +137,7 @@ export function notionLine(approval: Approval): string {
 function prItem(a: Assessment, ctx: MenuContext): string[] {
 	const lines: string[] = [];
 	const ref = a.pr.url;
+	const codexOptional = codexMarkedOptional(a.pr, ctx.config);
 	lines.push(
 		// An action of its own keeps SwiftBar from drawing the item disabled; hovering still opens the submenu.
 		`#${a.pr.number} ${menuText(a.pr.title)} | sfimage=${GROUP_ICON[a.group]} href=${a.pr.url} tooltip=${quote(menuText(`${a.pr.author} · ${a.reason}`, 120))}`,
@@ -159,6 +161,7 @@ function prItem(a: Assessment, ctx: MenuContext): string[] {
 		if (cr) lines.push(`--${cr} | size=12 href=${a.pr.url}/checks`);
 		const codex = codexLine(a.codex, a.queued.some((e) => e.bot === 'codex'), ctx.now, a.approvals.codex);
 		if (codex) lines.push(`--${codex} | size=12 href=${a.pr.url}`);
+		if (codexOptional) lines.push(`--${menuText(`Codex review not needed (${ctx.config.labels.codexOptional})`, 80)} | size=12 href=${a.pr.url}`);
 		lines.push(`--${humanLine(a.approvals.human)} | size=12 href=${a.pr.url}/files`);
 	}
 	lines.push('-----');
@@ -214,6 +217,16 @@ function prItem(a: Assessment, ctx: MenuContext): string[] {
 			const title = ready.skipping.length > 0 ? `Finish ${shortSkipped(ready.skipping)}` : 'Finish: rebase, merge and update the card';
 			const tooltip = `Rebase, merge when CI passes and update the card${ready.skipping.length ? `. ${describeSkipped(ready.skipping)}` : ''}`;
 			lines.push(`--${menuText(title, 80)} | sfimage=checkmark.seal tooltip=${quote(menuText(tooltip, 160))} ${action(ctx, ['finish', ref], { terminal: true })}`);
+		}
+	}
+	const optionalLabel = ctx.config.labels.codexOptional;
+	if (optionalLabel) {
+		// Only a label for the team to see: Codex can still be requested and still counts.
+		lines.push(`--Edit PR | sfimage=square.and.pencil href=${a.pr.url}`);
+		if (codexOptional) {
+			lines.push(`----${menuText(`Codex review is needed again (remove ${optionalLabel})`, 80)} | ${action(ctx, ['edit', ref, '--codex-required'])}`);
+		} else {
+			lines.push(`----${menuText(`Codex review not needed (add ${optionalLabel})`, 80)} | ${action(ctx, ['edit', ref, '--codex-optional'])}`);
 		}
 	}
 	lines.push(`--Open on GitHub | sfimage=safari href=${a.pr.url}`);

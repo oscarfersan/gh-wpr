@@ -58,6 +58,11 @@ export async function requestReviewers(repo: string, number: number, logins: str
 	await gh(args);
 }
 
+/** Adds or removes a label on a PR. The label must already exist in the repository. */
+export async function setLabel(repo: string, number: number, label: string, on: boolean): Promise<void> {
+	await gh(['pr', 'edit', String(number), '--repo', repo, on ? '--add-label' : '--remove-label', label]);
+}
+
 export async function openInBrowser(url: string): Promise<void> {
 	await execFileAsync(process.platform === 'darwin' ? 'open' : 'xdg-open', [url]);
 }

@@ -49,6 +49,8 @@ export interface LabelsConfig {
 	needsReview: string;
 	needsAuthor: string;
 	approved: string;
+	/** Marks a PR where the team agreed a Codex review is not needed. Only shown; it changes nothing else. */
+	codexOptional: string;
 }
 
 export type MergeMethod = 'merge' | 'squash' | 'rebase';
@@ -144,6 +146,7 @@ export const DEFAULTS: Omit<Config, 'repos' | 'team' | 'localPaths'> = {
 		needsReview: 'needs-review',
 		needsAuthor: 'needs-author-action',
 		approved: 'approved',
+		codexOptional: 'codex_review:disabled',
 	},
 	finish: {
 		mergeMethod: 'merge',
