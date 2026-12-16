@@ -71,6 +71,7 @@ async function push(dir: string, target: RebaseTarget): Promise<string> {
  * Rebases the PR's branch onto its base in a worktree of `clone`, so the working
  * copy is never touched, and force-pushes it with a lease. On conflicts the worktree
  * is kept with the rebase in progress; once resolved there, running this again pushes it.
+ * If the branch was pushed from elsewhere in the meantime, the worktree is discarded.
  */
 export async function rebaseOntoBase(clone: string, target: RebaseTarget, options: { dryRun: boolean }): Promise<RebaseResult> {
 	if (!existsSync(join(clone, '.git'))) throw new GitError(`${clone} is not a git clone`);
@@ -86,7 +87,9 @@ export async function rebaseOntoBase(clone: string, target: RebaseTarget, option
 	const dir = worktreeDir(target);
 	if (existsSync(dir)) {
 		const marker = existsSync(markerFile(dir)) ? (JSON.parse(readFileSync(markerFile(dir), 'utf8')) as Marker) : null;
-		if (await rebaseInProgress(dir)) {
+		// Someone pushed since (a rebase done in the clone, say): what this worktree holds is about an old head.
+		const outdated = marker !== null && marker.headOid !== target.headOid;
+		if (!outdated && (await rebaseInProgress(dir))) {
 			const files = (await git(dir, ['diff', '--name-only', '--diff-filter=U'])).split('\n').filter(Boolean);
 			return { kind: 'conflict', worktree: dir, files };
 		}

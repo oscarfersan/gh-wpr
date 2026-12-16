@@ -164,6 +164,7 @@ changes, or a draft, always blocks it.
 2. **On conflicts** it stops and keeps the worktree with the rebase in progress, and nothing is pushed.
    Resolve them there and run `git rebase --continue`, or let Claude Code do it with
    `gh wpr finish <pr> --claude`. Then run `gh wpr finish <pr>` again to push.
+   If you rebase and push from your own clone instead, the next `finish` discards that worktree.
 3. **Wait for CI** on the new commit. The PR is queued on your machine, and every refresh of the menu
    bar (or `gh wpr tick`) checks it. A failed CI, a new push or a conflict cancels it, with a notification.
 4. **Merge** with `finish.mergeMethod` (`merge`, `squash` or `rebase`) and delete the branch

@@ -247,6 +247,20 @@ describe('rebaseOntoBase', () => {
 		execFileSync('git', ['-C', origin, 'merge-base', '--is-ancestor', 'develop', 'feature/clash']);
 	});
 
+	it('discards a conflicted worktree when the branch was rebased and pushed from elsewhere', async () => {
+		const oid = branch('feature/elsewhere', 'a.txt', 'branch side again');
+		advanceBase('a.txt', 'base side again');
+		const target = { repo: 'acme/api', number: 7, baseRef: 'develop', headRef: 'feature/elsewhere', headOid: oid };
+		assert.equal((await rebaseOntoBase(clone, target, { dryRun: false })).kind, 'conflict');
+
+		git(clone, 'switch', '-q', '--detach', 'origin/develop');
+		commit(clone, 'a.txt', 'both sides again');
+		git(clone, 'push', '-q', '--force', 'origin', 'HEAD:feature/elsewhere');
+		const headOid = git(clone, 'rev-parse', 'HEAD');
+		assert.deepEqual(await rebaseOntoBase(clone, { ...target, headOid }, { dryRun: false }), { kind: 'up_to_date', headOid });
+		assert.ok(!existsSync(worktreeDir(target)), 'the outdated worktree is removed');
+	});
+
 	it('moves the local branch to the rebased head, also when it is checked out', async () => {
 		const oid = branch('feature/local', 'f.txt', 'x');
 		advanceBase('g.txt', 'y');
