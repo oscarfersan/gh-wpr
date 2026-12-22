@@ -2,6 +2,7 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Config } from './config.ts';
 import { codexReviewedOids } from './bots/codex.ts';
+import { closingIssues } from './finish/issues.ts';
 import { graphql } from './github.ts';
 import { stateDir } from './paths.ts';
 import { sameChangesAs } from './rebase.ts';
@@ -17,7 +18,7 @@ import { minutesSince, normLogin } from './util.ts';
  */
 
 const PR_FIELDS = `
-	number title url state isDraft mergeable updatedAt headRefOid baseRefName headRefName isCrossRepository
+	number title url body state isDraft mergeable updatedAt headRefOid baseRefName headRefName isCrossRepository
 	author { login }
 	repository { nameWithOwner }
 	labels(first: 30) { nodes { name } }
@@ -76,6 +77,7 @@ interface RawPr {
 	number: number;
 	title: string;
 	url: string;
+	body: string;
 	/** OPEN | CLOSED | MERGED */
 	state: string;
 	isDraft: boolean;
@@ -163,6 +165,7 @@ export function mapPullRequest(raw: RawPr): PullRequest {
 			.map(toCheckRun)
 			.filter((c): c is CheckRun => c !== null),
 		labels: raw.labels.nodes.map((l) => l.name),
+		closes: closingIssues(raw.body ?? '', raw.repository.nameWithOwner),
 		requestedReviewers: raw.reviewRequests.nodes
 			.map((n) => (n.requestedReviewer && 'login' in n.requestedReviewer ? normLogin(n.requestedReviewer.login) : null))
 			.filter((l): l is string => l !== null),
@@ -226,7 +229,7 @@ async function fetchDetails(targets: { repo: string; number: number }[]): Promis
 }
 
 interface Cache {
-	version: 6;
+	version: 7;
 	fullAt: string | null;
 	prs: Record<string, PullRequest>;
 	/** Whether an older commit has the same PR diff as a head (`sameChangesKey`). Answers never change. */
@@ -238,11 +241,11 @@ const cacheFile = (): string => join(stateDir(), 'snapshot.json');
 function readCache(): Cache {
 	try {
 		const parsed = JSON.parse(readFileSync(cacheFile(), 'utf8')) as Cache;
-		if (parsed.version === 6) return parsed;
+		if (parsed.version === 7) return parsed;
 	} catch {
 		// Missing or corrupt cache: start over.
 	}
-	return { version: 6, fullAt: null, prs: {}, sameChanges: {} };
+	return { version: 7, fullAt: null, prs: {}, sameChanges: {} };
 }
 
 function writeCache(cache: Cache): void {
@@ -303,7 +306,7 @@ export async function loadSnapshot(config: Config, options: SnapshotOptions = {}
 	const byKey = new Map(fetched.map((pr) => [prKey(pr), pr]));
 
 	const prs: PullRequest[] = [];
-	const next: Cache = { version: 6, fullAt: full ? now.toISOString() : cache.fullAt, prs: {}, sameChanges: {} };
+	const next: Cache = { version: 7, fullAt: full ? now.toISOString() : cache.fullAt, prs: {}, sameChanges: {} };
 	for (const p of light) {
 		const key = prKey({ repo: p.repository.nameWithOwner, number: p.number });
 		const refetched = stale.some((s) => s.repository.nameWithOwner === p.repository.nameWithOwner && s.number === p.number);

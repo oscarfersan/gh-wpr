@@ -128,6 +128,8 @@ function propertyText(prop: Json | undefined): string {
 export interface Card {
 	id: string;
 	url: string;
+	/** Text of the commit property. */
+	commit?: string;
 }
 
 export async function findCards(token: string, schema: Schema, tracker: TrackerConfig, repo: string, number: number): Promise<Card[]> {
@@ -137,7 +139,7 @@ export async function findCards(token: string, schema: Schema, tracker: TrackerC
 	const pages = (result.results ?? []) as Json[];
 	return pages
 		.filter((page) => mentionsPr(propertyText((page.properties as Record<string, Json>)?.[tracker.prProperty]), repo, number))
-		.map((page) => ({ id: String(page.id), url: String(page.url ?? '') }));
+		.map((page) => ({ id: String(page.id), url: String(page.url ?? ''), commit: propertyText((page.properties as Record<string, Json>)?.[tracker.commitProperty]) }));
 }
 
 export function cardUpdate(schema: Schema, tracker: TrackerConfig, status: string | null, commit: string): Json {
@@ -153,6 +155,8 @@ export function cardUpdate(schema: Schema, tracker: TrackerConfig, status: strin
 export type CardResult =
 	| { kind: 'updated'; cards: Card[]; status: string | null; failed: { card: Card; error: string }[] }
 	| { kind: 'would_update'; cards: Card[]; status: string | null }
+	/** Every card already has this merge commit (only with `onlyMissing`). */
+	| { kind: 'up_to_date'; cards: Card[] }
 	| { kind: 'not_found' };
 
 /**
@@ -163,15 +167,18 @@ export async function updateCard(
 	tracker: TrackerConfig,
 	pr: { repo: string; number: number; baseRef: string },
 	commit: string,
-	options: { dryRun: boolean },
+	options: { dryRun: boolean; onlyMissing?: boolean },
 ): Promise<CardResult> {
 	const token = await notionToken();
 	if (!token) throw new TrackerError(`No Notion token: run "gh wpr auth notion" or set ${TOKEN_ENV}`);
 	const schema = await readSchema(token, tracker.dataSourceId);
 	const problems = schemaProblems(schema, tracker).filter((p) => !p.includes('statusByBase'));
 	if (problems.length > 0) throw new TrackerError(`Notion card settings: ${problems.join('; ')}`);
-	const cards = await findCards(token, schema, tracker, pr.repo, pr.number);
-	if (cards.length === 0) return { kind: 'not_found' };
+	const found = await findCards(token, schema, tracker, pr.repo, pr.number);
+	if (found.length === 0) return { kind: 'not_found' };
+	// A card that already has the commit may have moved on (e.g. to production): do not take it back.
+	const cards = options.onlyMissing ? found.filter((c) => !c.commit?.includes(commit)) : found;
+	if (cards.length === 0) return { kind: 'up_to_date', cards: found };
 	const status = statusForBase(tracker.statusByBase, pr.baseRef);
 	if (options.dryRun) return { kind: 'would_update', cards, status };
 	const update = cardUpdate(schema, tracker, status, commit);

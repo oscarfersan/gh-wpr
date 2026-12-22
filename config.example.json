@@ -46,6 +46,10 @@
 		"waitForCi": true,
 		"requireBots": false
 	},
+	"issues": {
+		"closeOnMerge": false,
+		"doneStatus": "Done"
+	},
 	"tracker": {
 		"kind": "none",
 		"dataSourceId": "",

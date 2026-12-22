@@ -7,15 +7,18 @@ import type { FinishEntry } from '../finish/queue.ts';
 import { KEYCHAIN, notionToken, TOKEN_ENV, updateCard } from '../finish/notion.ts';
 import type { CardResult } from '../finish/notion.ts';
 import { deleteLocalBranch, rebaseOntoBase, syncLocalBranch } from '../finish/rebase.ts';
+import { closeIssues, issueName, issueUrl, readPr, unmentionedIssues } from '../finish/issues.ts';
+import type { IssueResult, MergedPr } from '../finish/issues.ts';
 import type { LocalDelete, LocalSync } from '../finish/rebase.ts';
 import { color } from '../format.ts';
 import { gh } from '../github.ts';
 import type { Notice } from '../notify.ts';
 import { loadSnapshot } from '../snapshot.ts';
-import { resolveTarget } from '../target.ts';
+import { NotOpenError, parseTarget, resolveTarget } from '../target.ts';
 import { assess } from '../turn.ts';
 import { describeSkipped, finishReadiness } from '../finish/ready.ts';
 import { prKey } from '../types.ts';
+import type { PullRequest } from '../types.ts';
 import { short } from '../util.ts';
 
 export class FinishError extends Error {}
@@ -42,17 +45,65 @@ export function describeCard(result: CardResult, commit: string): string {
 		}
 		case 'would_update':
 			return `${color.yellow('○')} Would update the ${cardsWord(result.cards.length)}: ${result.status ? `status "${result.status}"` : 'status unchanged'}, merge commit → ${result.cards.map((c) => c.url).join(', ')}`;
+		case 'up_to_date':
+			return color.dim(`The ${cardsWord(result.cards.length)} already ${result.cards.length === 1 ? 'has' : 'have'} the merge commit`);
 		case 'not_found':
 			return `${color.yellow('!')} No card links to this PR; update it by hand`;
 	}
 }
 
-async function cardStep(config: Config, entry: { repo: string; number: number; baseRef: string }, commit: string, dryRun: boolean): Promise<string> {
+async function cardStep(config: Config, entry: { repo: string; number: number; baseRef: string }, commit: string, options: { dryRun: boolean; onlyMissing?: boolean }): Promise<string> {
 	if (config.tracker.kind === 'none') return color.dim('No tracker configured; no card to update');
 	try {
-		return describeCard(await updateCard(config.tracker, entry, commit, { dryRun }), commit);
+		return describeCard(await updateCard(config.tracker, entry, commit, options), commit);
 	} catch (error) {
 		return `${color.red('✗')} Card not updated: ${(error as Error).message}`;
+	}
+}
+
+export function describeIssue(result: IssueResult, pr: { repo: string; number: number }): string {
+	const name = issueName(result.ref, pr.repo);
+	const retry = `run "gh wpr finish ${pr.repo}#${pr.number}" to try again`;
+	switch (result.kind) {
+		case 'would_close':
+			return `${color.yellow('○')} Would close ${name}${result.status ? ` and set it to "${result.status}"` : ''} → ${issueUrl(result.ref)}`;
+		case 'closed':
+		case 'already_closed': {
+			const status = result.status ? `, status "${result.status}"` : '';
+			const done = `${color.green('✓')} ${result.kind === 'closed' ? 'Closed' : 'Already closed:'} ${name}${status} → ${issueUrl(result.ref)}`;
+			return done + result.problems.map((p) => `\n${color.yellow('!')} ${name}: ${p}`).join('');
+		}
+		case 'kept_open':
+			return `${color.yellow('!')} Left ${name} open: ${issueName(result.other, pr.repo)} also closes it`;
+		case 'not_an_issue':
+			return `${color.yellow('!')} ${name} is a pull request, not an issue; left as it is`;
+		case 'failed':
+			return `${color.red('✗')} ${name} not closed: ${result.error}; ${retry}`;
+	}
+}
+
+/** Closes the issues of a PR. Never throws: the merge is already done. */
+async function issueStep(config: Config, target: { repo: string; number: number }, commit: string, open: PullRequest[], dryRun: boolean): Promise<string[]> {
+	if (!config.issues.closeOnMerge) return [];
+	let pr: MergedPr;
+	try {
+		pr = await readPr(target.repo, target.number);
+	} catch (error) {
+		return [`${color.red('✗')} Issues not closed: ${(error as Error).message.split('\n')[0]}; run "gh wpr finish ${label(target)}" to try again`];
+	}
+	return (await closeIssues(config.issues, pr, commit, open, { dryRun })).map((r) => describeIssue(r, target));
+}
+
+/** Warns about issues linked to the branch that the description forgets, while there is time to add them. */
+async function warnUnmentioned(config: Config, pr: { repo: string; number: number; headRef: string }): Promise<void> {
+	if (!config.issues.closeOnMerge) return;
+	try {
+		const { body } = await readPr(pr.repo, pr.number);
+		for (const n of await unmentionedIssues({ repo: pr.repo, headRef: pr.headRef, body })) {
+			console.log(`${color.yellow('!')} #${n} is linked to this branch, but the PR does not mention it, so it stays open. Add "Closes #${n}" to the description before the merge to close it`);
+		}
+	} catch (error) {
+		console.log(color.dim(`Could not check the issues linked to the branch: ${(error as Error).message.split('\n')[0]}`));
 	}
 }
 
@@ -93,12 +144,13 @@ export function describeLocalDelete(result: LocalDelete, branch: string): string
 	}
 }
 
-/** Merges a queued PR, deletes its branch (on origin and in the local clone) and updates its card. */
-async function mergeEntry(config: Config, entry: FinishEntry, dryRun: boolean): Promise<{ lines: string[]; commit: string | null }> {
+/** Merges a queued PR, deletes its branch (on origin and in the local clone), updates its card and closes its issues. */
+async function mergeEntry(config: Config, entry: FinishEntry, open: PullRequest[], dryRun: boolean): Promise<{ lines: string[]; commit: string | null }> {
 	const lines: string[] = [];
 	if (dryRun) {
 		lines.push(`${color.yellow('○')} Would merge ${label(entry)} (${config.finish.mergeMethod})`);
-		lines.push(await cardStep(config, entry, entry.headOid, true));
+		lines.push(await cardStep(config, entry, entry.headOid, { dryRun }));
+		lines.push(...(await issueStep(config, entry, entry.headOid, open, true)));
 		return { lines, commit: null };
 	}
 	const message =
@@ -124,7 +176,8 @@ async function mergeEntry(config: Config, entry: FinishEntry, dryRun: boolean): 
 			}
 		}
 	}
-	lines.push(await cardStep(config, entry, commit, false));
+	lines.push(await cardStep(config, entry, commit, { dryRun }));
+	lines.push(...(await issueStep(config, entry, commit, open, false)));
 	return { lines, commit };
 }
 
@@ -147,12 +200,12 @@ export async function runFinishQueue(config: Config, options: { dryRun: boolean 
 	for (const entry of entries) {
 		const pr = byKey.get(prKey(entry));
 		if (!pr) {
-			// Merged by hand while it waited: still update the card.
-			const merged = await gh(['api', `repos/${entry.repo}/pulls/${entry.number}`, '--jq', 'select(.merged) | .merge_commit_sha']).then((s) => s.trim(), () => '');
+			// Merged by hand while it waited: still update the card and close the issues.
+			const merged = await readPr(entry.repo, entry.number).then((p) => p.mergeCommit, () => null);
 			if (merged) {
-				const card = await cardStep(config, entry, merged, options.dryRun);
-				lines.push(`${color.green('✓')} ${label(entry)} was merged on GitHub`, card);
-				notices.push({ title: `Merged #${entry.number}`, body: card.replace(/\x1b\[[0-9;]*m/g, ''), url: entry.url });
+				const steps = [await cardStep(config, entry, merged, options), ...(await issueStep(config, entry, merged, snapshot.prs, options.dryRun))];
+				lines.push(`${color.green('✓')} ${label(entry)} was merged on GitHub`, ...steps);
+				notices.push({ title: `Merged #${entry.number}`, body: steps.join(' · ').replace(/\x1b\[[0-9;]*m/g, ''), url: entry.url });
 			} else lines.push(color.dim(`− ${label(entry)}: dropped (closed)`));
 			continue;
 		}
@@ -167,7 +220,7 @@ export async function runFinishQueue(config: Config, options: { dryRun: boolean 
 			continue;
 		}
 		try {
-			const result = await mergeEntry(config, entry, options.dryRun);
+			const result = await mergeEntry(config, entry, snapshot.prs, options.dryRun);
 			lines.push(...result.lines);
 			if (options.dryRun) kept.push(entry);
 			else notices.push({ title: `Merged #${entry.number}`, body: result.lines.slice(1).join(' · ').replace(/\x1b\[[0-9;]*m/g, ''), url: entry.url });
@@ -181,16 +234,53 @@ export async function runFinishQueue(config: Config, options: { dryRun: boolean 
 	return { lines, notices };
 }
 
+/** The merged PR a target names, looking in every followed repo when it only gives a number. */
+async function findMerged(config: Config, target: string, repo: string | undefined): Promise<MergedPr | null> {
+	const { repo: named, number } = parseTarget(target, repo);
+	const read = await Promise.all(
+		(named ? [named] : config.repos).map((r) =>
+			readPr(r, number).catch((error) => {
+				if (/HTTP 404/.test((error as Error).message)) return null;
+				throw error;
+			}),
+		),
+	);
+	const merged = read.filter((p) => p?.mergeCommit);
+	if (merged.length > 1) throw new FinishError(`#${number} is merged in ${merged.map((p) => p?.repo).join(' and ')}; pass --repo`);
+	return merged[0] ?? null;
+}
+
+/** A PR that is already merged: only its card and its issues are left. */
+async function finishMerged(config: Config, pr: MergedPr, open: PullRequest[], dryRun: boolean): Promise<number> {
+	const commit = pr.mergeCommit as string;
+	console.log(`${label(pr)} is already merged into ${pr.baseRef} as ${short(commit)}`);
+	console.log(await cardStep(config, pr, commit, { dryRun, onlyMissing: true }));
+	for (const line of await issueStep(config, pr, commit, open, dryRun)) console.log(line);
+	if (!dryRun) writeFinishQueue(readFinishQueue().filter((e) => prKey(e) !== prKey(pr)));
+	return 0;
+}
+
 /**
  * Finishes an approved PR: rebases it onto its base in a worktree, force-pushes
- * with a lease, then merges it once CI passes and updates its card.
+ * with a lease, then merges it once CI passes, updates its card and closes its issues.
  */
 export async function finish(config: Config, target: string, repo: string | undefined, options: { dryRun: boolean; claude: boolean }): Promise<number> {
 	const snapshot = await loadSnapshot(config);
-	const found = resolveTarget(target, repo, config, snapshot.prs);
+	let found: PullRequest;
+	try {
+		found = resolveTarget(target, repo, config, snapshot.prs);
+	} catch (error) {
+		const merged = error instanceof NotOpenError ? await findMerged(config, target, repo) : null;
+		if (!merged) throw error;
+		return finishMerged(config, merged, snapshot.prs, options.dryRun);
+	}
 	const fresh = await loadSnapshot(config, { fresh: [prKey(found)] });
 	const pr = fresh.prs.find((p) => prKey(p) === prKey(found));
-	if (!pr) throw new FinishError(`${label(found)} is no longer open`);
+	if (!pr) {
+		const merged = await findMerged(config, String(found.number), found.repo);
+		if (merged) return finishMerged(config, merged, fresh.prs, options.dryRun);
+		throw new FinishError(`${label(found)} is no longer open`);
+	}
 	const queued = readFinishQueue().find((e) => prKey(e) === prKey(pr) && e.headOid === pr.headOid);
 	if (queued) {
 		// After our own push the bots' approvals are on the old commit, so do not check them again.
@@ -213,6 +303,7 @@ export async function finish(config: Config, target: string, repo: string | unde
 
 	console.log(`Finishing ${label(pr)} ${color.dim(`${pr.headRef} → ${pr.baseRef}`)}`);
 	if (ready.skipping.length > 0) console.log(color.yellow(`! Going ahead without the optional reviews: ${describeSkipped(ready.skipping)}`));
+	await warnUnmentioned(config, { repo: pr.repo, number: pr.number, headRef: pr.headRef });
 	const rebase = await rebaseOntoBase(clone, { repo: pr.repo, number: pr.number, baseRef: pr.baseRef, headRef: pr.headRef, headOid: pr.headOid }, { dryRun: options.dryRun });
 	let headOid = pr.headOid;
 	let pushed = false;
@@ -259,8 +350,8 @@ export async function finish(config: Config, target: string, repo: string | unde
 		createdAt: new Date().toISOString(),
 	};
 	if (options.dryRun) {
-		console.log(color.dim(config.finish.waitForCi ? 'Then: wait for CI, merge, and update the card' : 'Then: merge and update the card'));
-		console.log((await mergeEntry(config, entry, true)).lines.join('\n'));
+		console.log(color.dim(config.finish.waitForCi ? 'Then, once CI passes:' : 'Then:'));
+		console.log((await mergeEntry(config, entry, fresh.prs, true)).lines.join('\n'));
 		return 0;
 	}
 	writeFinishQueue(upsertFinish(readFinishQueue(), entry));

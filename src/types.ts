@@ -52,6 +52,11 @@ export interface Reaction {
 	at: string;
 }
 
+export interface IssueRef {
+	repo: string;
+	number: number;
+}
+
 export interface PullRequest {
 	repo: string;
 	number: number;
@@ -80,6 +85,8 @@ export interface PullRequest {
 	sameChangesAs?: string[];
 	checkRuns: CheckRun[];
 	labels: string[];
+	/** Issues the description closes ("Closes #12"). */
+	closes?: IssueRef[];
 	requestedReviewers: string[];
 	reviews: Review[];
 	comments: IssueComment[];

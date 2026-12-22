@@ -3,6 +3,9 @@ import type { PullRequest } from './types.ts';
 
 export class TargetError extends Error {}
 
+/** The PR is not among the open ones; it may be merged. */
+export class NotOpenError extends TargetError {}
+
 const URL_RE = /github\.com\/([^/\s]+\/[^/\s]+)\/pull\/(\d+)/;
 
 /** Accepts "123", "#123", "owner/repo#123" or a PR URL, with an optional --repo. */
@@ -26,5 +29,5 @@ export function resolveTarget(input: string, repoFlag: string | undefined, confi
 		throw new TargetError(`#${target.number} exists in ${matches.map((m) => m.repo).join(' and ')}; pass --repo`);
 	}
 	const where = target.repo ?? config.repos.join(', ');
-	throw new TargetError(`No open PR #${target.number} in ${where}`);
+	throw new NotOpenError(`No open PR #${target.number} in ${where}`);
 }

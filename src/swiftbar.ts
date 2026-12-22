@@ -5,6 +5,7 @@ import type { CodexState } from './bots/codex.ts';
 import { codexMarkedOptional } from './commands/edit.ts';
 import { nudgeTargets } from './commands/nudge.ts';
 import { GROUP_TITLE } from './format.ts';
+import { issueName, issueUrl } from './finish/issues.ts';
 import type { Config } from './config.ts';
 import type { Assessment, Group } from './turn.ts';
 import { GROUP_ORDER, openerName } from './turn.ts';
@@ -164,6 +165,8 @@ function prItem(a: Assessment, ctx: MenuContext): string[] {
 		if (codexOptional) lines.push(`--${menuText(`Codex review not needed (${ctx.config.labels.codexOptional})`, 80)} | size=12 href=${a.pr.url}`);
 		lines.push(`--${humanLine(a.approvals.human)} | size=12 href=${a.pr.url}/files`);
 	}
+	const closes = a.pr.closes ?? [];
+	for (const ref of closes) lines.push(`--Closes ${issueName(ref, a.pr.repo)} | size=12 href=${issueUrl(ref)}`);
 	lines.push('-----');
 	if (a.aiActionable) {
 		// Codex is optional, so the author picks which bots to ask. With only one of them pending,
@@ -215,7 +218,8 @@ function prItem(a: Assessment, ctx: MenuContext): string[] {
 		const ready = finishReadiness(a.approvals, a.pr.isDraft, ctx.config);
 		if (ready.ok) {
 			const title = ready.skipping.length > 0 ? `Finish ${shortSkipped(ready.skipping)}` : 'Finish: rebase, merge and update the card';
-			const tooltip = `Rebase, merge when CI passes and update the card${ready.skipping.length ? `. ${describeSkipped(ready.skipping)}` : ''}`;
+			const closing = ctx.config.issues.closeOnMerge && closes.length > 0 ? `, then close ${closes.map((r) => issueName(r, a.pr.repo)).join(', ')}` : '';
+			const tooltip = `Rebase, merge when CI passes and update the card${closing}${ready.skipping.length ? `. ${describeSkipped(ready.skipping)}` : ''}`;
 			lines.push(`--${menuText(title, 80)} | sfimage=checkmark.seal tooltip=${quote(menuText(tooltip, 160))} ${action(ctx, ['finish', ref], { terminal: true })}`);
 		}
 	}

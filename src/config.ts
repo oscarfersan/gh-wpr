@@ -66,6 +66,13 @@ export interface FinishConfig {
 	requireBots: boolean;
 }
 
+export interface IssuesConfig {
+	/** After the merge, close the issues the PR closes ("Closes #12"). GitHub only does it on the default branch. */
+	closeOnMerge: boolean;
+	/** Issue status set on them. Empty leaves the status alone. */
+	doneStatus: string;
+}
+
 export type TrackerKind = 'none' | 'notion';
 
 export interface TrackerConfig {
@@ -108,6 +115,7 @@ export interface Config {
 	nudge: NudgeConfig;
 	labels: LabelsConfig;
 	finish: FinishConfig;
+	issues: IssuesConfig;
 	tracker: TrackerConfig;
 }
 
@@ -153,6 +161,10 @@ export const DEFAULTS: Omit<Config, 'repos' | 'team' | 'localPaths'> = {
 		deleteBranch: true,
 		waitForCi: true,
 		requireBots: false,
+	},
+	issues: {
+		closeOnMerge: false,
+		doneStatus: 'Done',
 	},
 	tracker: {
 		kind: 'none',
@@ -265,6 +277,7 @@ export function parseConfig(raw: unknown): Config {
 		nudge: parseNudge(raw.nudge),
 		labels: merge(DEFAULTS.labels, raw.labels, 'labels'),
 		finish: parseFinish(raw.finish),
+		issues: merge(DEFAULTS.issues, raw.issues, 'issues'),
 		tracker: parseTracker(raw.tracker),
 	};
 }

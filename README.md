@@ -120,7 +120,7 @@ gh wpr edit 123 --codex-optional  Label the PR so the team knows Codex review is
 gh wpr edit 123 --codex-required  Remove that label
 gh wpr open 123                Open the PR in the browser
 gh wpr claude 123              Start Claude Code in the repo with a prompt about the PR
-gh wpr finish 123              Rebase an approved PR, merge it when CI passes, update its card
+gh wpr finish 123              Rebase an approved PR, merge it when CI passes, update its card, close its issues
 gh wpr finish 123 --dry-run    Show what it would do
 gh wpr auth notion             Store your Notion token in the keychain
 gh wpr init                    Set up, or fill in what is missing
@@ -137,7 +137,7 @@ Settings that are the same for the whole team can be committed to each repositor
 
 | Team: `.github/wpr.json` in the repo                     | Personal: `~/.config/gh-wpr/config.json`      |
 | -------------------------------------------------------- | --------------------------------------------- |
-| `team`, `ignoreChecks`, `coderabbit`, `codex`, `notion`, `nudge`, `labels`, `finish`, `tracker` | `repos`, `localPaths`, `notify`, `claude`, `fullRefreshMinutes` |
+| `team`, `ignoreChecks`, `coderabbit`, `codex`, `notion`, `nudge`, `labels`, `finish`, `issues`, `tracker` | `repos`, `localPaths`, `notify`, `claude`, `fullRefreshMinutes` |
 
 - `gh wpr` reads the file from the default branch through the GitHub API, so no clone is needed, and
   fetches it again at most once an hour (`gh wpr doctor` and `gh wpr init` always fetch it).
@@ -175,9 +175,14 @@ changes, or a draft, always blocks it.
 5. **Update the cards**, if `tracker` is set: every card whose PR property links to the PR (one PR can
    close several cards) gets the status for the PR's base branch and the merge commit. When no card
    matches, it says so. A queued PR that someone merges on github.com still gets its card updated.
+6. **Close the issues**, if `issues.closeOnMerge` is on (see [Linked issues](#linked-issues)).
+
+On a PR that is already merged, `gh wpr finish <pr>` only does steps 5 and 6. Use it when one of them
+failed, or when the PR was merged by hand. A card that already has the merge commit is left as it is.
 
 ```json
 "finish": { "mergeMethod": "merge", "deleteBranch": true, "waitForCi": true, "requireBots": false },
+"issues": { "closeOnMerge": true, "doneStatus": "Done" },
 "tracker": {
   "kind": "notion",
   "dataSourceId": "<database or data source id>",
@@ -188,7 +193,7 @@ changes, or a draft, always blocks it.
 }
 ```
 
-`finish` and `tracker` are team settings, so they usually go in `.github/wpr.json`. The Notion token is
+`finish`, `issues` and `tracker` are team settings, so they usually go in `.github/wpr.json`. The Notion token is
 personal and never goes in a file:
 
 1. Create a token. Either:
@@ -201,6 +206,24 @@ personal and never goes in a file:
 
 `gh wpr doctor` checks that the properties exist, have a usable type (PR: URL or text; status: status or
 select; commit: text or URL) and that every status in `statusByBase` is an option.
+
+### Linked issues
+
+GitHub closes the issues of a PR only when it merges into the repository's default branch. If your PRs go to
+another branch, turn on `issues.closeOnMerge` (off by default) and `finish` closes them right after the merge.
+
+- Write one keyword per issue in the PR description: `Closes #12`, `Fixes owner/repo#12` or
+  `Resolves <issue URL>`. `Closes #12, #13` only closes #12, as on GitHub. Use `Refs #12` for a PR that
+  solves only part of an issue. The description is read again at merge time.
+- Each issue is closed as completed, gets a comment with the PR and the merge commit, and its status is set to
+  `issues.doneStatus` (`""` leaves the status alone).
+- If another open PR in the repos you follow also closes the issue, it stays open until that one is merged.
+- `finish` warns when an open issue is linked to the PR's branch but the description does not mention it.
+- A failure here never undoes the merge.
+
+The PR's menu shows the issues it closes, and `gh wpr doctor` checks that the status exists. Update `gh wpr` on
+every machine before adding `issues` to `.github/wpr.json`: older versions ignore a team file with a setting
+they do not know.
 
 ## Asking for a review
 

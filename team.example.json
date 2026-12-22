@@ -26,6 +26,10 @@
 		"waitForCi": true,
 		"requireBots": false
 	},
+	"issues": {
+		"closeOnMerge": true,
+		"doneStatus": "Done"
+	},
 	"tracker": {
 		"kind": "notion",
 		"dataSourceId": "<database or data source id>",

@@ -7,7 +7,8 @@ import { color } from '../format.ts';
 import { gh } from '../github.ts';
 import { normLogin } from '../util.ts';
 import { notionToken, readSchema, schemaProblems } from '../finish/notion.ts';
-import type { TrackerConfig } from '../config.ts';
+import { repoStatuses } from '../finish/issues.ts';
+import type { Config, TrackerConfig } from '../config.ts';
 
 async function trackerCheck(token: string, tracker: TrackerConfig): Promise<Check> {
 	try {
@@ -23,6 +24,22 @@ async function trackerCheck(token: string, tracker: TrackerConfig): Promise<Chec
 			detail: (error as Error).message,
 			fix: 'Check "tracker.dataSourceId", that your token has not expired, and (for an integration secret) that the database is shared with it (••• → Connections)',
 		};
+	}
+}
+
+/** The status set on closed issues has to exist in every repo that uses issues. */
+async function issuesCheck(config: Config): Promise<Check> {
+	const feature = 'Linked issues';
+	const { doneStatus } = config.issues;
+	if (!doneStatus) return { feature, state: 'ok', detail: 'closed after the merge; status unchanged' };
+	try {
+		const repos = await Promise.all(config.repos.map(async (repo) => ({ repo, ...(await repoStatuses(repo)) })));
+		const missing = repos.filter((r) => r.hasIssues && !r.statuses.some((s) => s.toLowerCase() === doneStatus.toLowerCase())).map((r) => r.repo);
+		return missing.length === 0
+			? { feature, state: 'ok', detail: `closed after the merge, status "${doneStatus}"` }
+			: { feature, state: 'warn', detail: `no issue status "${doneStatus}" in ${missing.join(', ')}`, fix: 'Fix "issues.doneStatus", or set it to "" to leave the status alone' };
+	} catch (error) {
+		return { feature, state: 'warn', detail: `could not read the issue statuses: ${(error as Error).message.split('\n')[0]}`, fix: 'Set "issues.doneStatus" to "" if your GitHub has no issue statuses' };
 	}
 }
 import { PLUGIN_NAME, swiftbarPluginDir } from './swiftbar.ts';
@@ -100,6 +117,7 @@ export async function runChecks(): Promise<Check[]> {
 	const token = config.tracker.kind === 'none' ? null : await notionToken();
 	checks.push(...localChecks(loaded, { trackerToken: config.tracker.kind === 'none' ? undefined : token !== null }));
 	if (token) checks.push(await trackerCheck(token, config.tracker));
+	if (config.issues.closeOnMerge) checks.push(await issuesCheck(config));
 	checks.push(await swiftbarCheck());
 	return checks;
 }

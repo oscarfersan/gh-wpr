@@ -29,6 +29,7 @@ Usage
   gh wpr open <pr>                             Open the PR in the browser
   gh wpr claude <pr>                           Start Claude Code in the repo with a prompt about the PR
   gh wpr finish <pr> [--dry-run] [--claude]    Rebase an approved PR, merge it when CI passes, update its card
+                                               and close its issues; on a merged PR, only the last two
   gh wpr auth notion                           Store your Notion token in the keychain
   gh wpr swiftbar                              Print the SwiftBar menu (used by the plugin)
   gh wpr swiftbar install [--dir <folder>]     Install the SwiftBar plugin

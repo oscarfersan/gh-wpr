@@ -99,6 +99,9 @@ export function localChecks(loaded: Omit<LoadedConfig, 'path'>, options: { path?
 	} else if (options.trackerToken === false) {
 		checks.push({ feature: 'Tracker card', state: 'warn', detail: 'no Notion token, so "Finish" stops before merging', fix: 'Run "gh wpr auth notion"' });
 	}
+	if (!config.issues.closeOnMerge) {
+		checks.push({ feature: 'Linked issues', state: 'off', detail: '"issues.closeOnMerge" is off, so "Finish" does not close them' });
+	}
 	return checks;
 }
 
