@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
@@ -25,6 +25,7 @@ describe('two-branch Finish', () => {
 	let stateDir: string;
 	let mockWorkflow: string;
 	let mockPull: string;
+	let dispatchesPath: string;
 
 	const git = (cwd: string, ...args: string[]) => execFileSync(realGit, ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 	const commit = (file: string, contents: string) => {
@@ -45,11 +46,15 @@ describe('two-branch Finish', () => {
 		return oid;
 	};
 	const setRun = (oid: string, conclusion: string, returnedHead = oid) => {
+		const branch = `wpr/finish/pr-42/${oid}`;
+		const id = dispatches().indexOf(branch) + 1;
+		assert.ok(id, 'the candidate was dispatched');
 		writeFileSync(mockWorkflow, JSON.stringify({ workflow_runs: [{
-			head_sha: returnedHead, head_branch: `wpr/finish/pr-42/${oid}`, event: 'push',
+			id, head_sha: returnedHead, head_branch: branch, event: 'workflow_dispatch',
 			status: 'completed', conclusion, html_url: 'https://github.com/acme/api/actions/runs/5',
 		}] }));
 	};
+	const dispatches = (): string[] => JSON.parse(readFileSync(dispatchesPath, 'utf8'));
 	const tip = () => git(origin, 'rev-parse', 'development_v3');
 
 	beforeEach(() => {
@@ -59,6 +64,7 @@ describe('two-branch Finish', () => {
 		stateDir = join(root, 'state');
 		mockWorkflow = join(root, 'workflow.json');
 		mockPull = join(root, 'pull.json');
+		dispatchesPath = join(root, 'dispatches.json');
 		const bin = join(root, 'bin');
 		mkdirSync(bin);
 		mkdirSync(origin);
@@ -82,6 +88,7 @@ describe('two-branch Finish', () => {
 		destination = tip();
 		writeFileSync(mockPull, JSON.stringify({ html_url: url, body: '', state: 'closed', merged: true, merge_commit_sha: primary, base: { ref: 'development' } }));
 		writeFileSync(mockWorkflow, JSON.stringify({ workflow_runs: [] }));
+		writeFileSync(dispatchesPath, '[]');
 
 		// Git uses a real bare repo. The shims supply the remote identity and deterministic HTTP responses.
 		writeFileSync(join(bin, 'git'), `#!/bin/sh
@@ -92,14 +99,29 @@ else
 fi
 `, { mode: 0o755 });
 		writeFileSync(join(bin, 'gh'), `#!/usr/bin/env node
-const { readFileSync } = require('node:fs');
+const { readFileSync, writeFileSync } = require('node:fs');
 const args = process.argv.slice(2);
+const workflow = 'repos/acme/api/actions/workflows/test-dev.yml';
+const dispatchesPath = ${JSON.stringify(dispatchesPath)};
+const dispatches = JSON.parse(readFileSync(dispatchesPath));
+const workflowRuns = JSON.parse(readFileSync(${JSON.stringify(mockWorkflow)}));
 if (args[1] === 'graphql') {
 	console.log(JSON.stringify({ data: { viewer: { login: 'test' }, search: { nodes: [], pageInfo: { hasNextPage: false } } } }));
 } else if (args.includes('repos/acme/api/pulls/42')) {
 	process.stdout.write(readFileSync(${JSON.stringify(mockPull)}));
-} else if (args.includes('repos/acme/api/actions/workflows/test-dev.yml/runs')) {
-	process.stdout.write(readFileSync(${JSON.stringify(mockWorkflow)}));
+} else if (args.includes(workflow + '/runs') && args.includes('event=workflow_dispatch')) {
+	console.log(JSON.stringify(workflowRuns));
+} else if (args.includes(workflow + '/dispatches') && args.includes('POST')) {
+	const branch = args.find((arg) => arg.startsWith('ref=')).slice(4);
+	if (!branch.startsWith('wpr/finish/pr-42/')) throw new Error('Expected to dispatch the temporary branch');
+	dispatches.push(branch);
+	writeFileSync(dispatchesPath, JSON.stringify(dispatches));
+	console.log(JSON.stringify({ workflow_run_id: dispatches.length, html_url: 'https://github.com/acme/api/actions/runs/' + dispatches.length }));
+} else if (args[1].startsWith('repos/acme/api/actions/runs/')) {
+	const id = Number(args[1].split('/').at(-1));
+	const branch = dispatches[id - 1];
+	const run = workflowRuns.workflow_runs.find((run) => run.id === id);
+	console.log(JSON.stringify(run ?? { id, head_branch: branch, head_sha: branch.split('/').at(-1), event: 'workflow_dispatch', status: 'queued' }));
 } else {
 	console.error('Unexpected GitHub request', args);
 	process.exitCode = 1;
@@ -121,6 +143,7 @@ if (args[1] === 'graphql') {
 		assert.match((await tick()).lines.join('\n'), /development_v3 pending/);
 		assert.equal(readFinishQueue()[0].backport?.mergeCommit, primary);
 		const first = candidate();
+		assert.deepEqual(dispatches(), [`wpr/finish/pr-42/${first}`]);
 		assert.equal(tip(), destination);
 		assert.equal(git(origin, 'show', `${first}:pivot.txt`), 'v3 only');
 		assert.equal(git(origin, 'show', `${first}:shared.txt`), 'feature');
@@ -129,6 +152,7 @@ if (args[1] === 'graphql') {
 		setRun(first, 'success', primary);
 		await tick();
 		assert.equal(tip(), destination);
+		assert.equal(dispatches().length, 1);
 		setRun(first, 'failure');
 		assert.match((await tick()).lines.join('\n'), /finished with failure/);
 		assert.equal(tip(), destination);
@@ -140,6 +164,7 @@ if (args[1] === 'graphql') {
 		await tick();
 		const second = candidate();
 		assert.notEqual(second, first);
+		assert.deepEqual(dispatches(), [first, second].map((oid) => `wpr/finish/pr-42/${oid}`));
 		assert.equal(tip(), advanced);
 		assert.equal(git(origin, 'show', `${second}:v3-later.txt`), 'v3 advanced');
 		assert.equal(git(origin, 'for-each-ref', '--format=%(objectname)', 'refs/heads/wpr'), second);
@@ -181,6 +206,7 @@ if (args[1] === 'graphql') {
 		assert.match((await tick()).lines.join('\n'), /the change is already present/);
 		assert.equal(tip(), existing);
 		assert.equal(git(origin, 'for-each-ref', '--format=%(refname)', 'refs/heads/wpr'), '');
+		assert.deepEqual(dispatches(), []);
 		assert.deepEqual(readFinishQueue(), []);
 	});
 });

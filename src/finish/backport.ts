@@ -9,6 +9,8 @@ import { git, removeWorktree, worktreeDir } from './rebase.ts';
 export interface Candidate {
 	base: string;
 	oid: string;
+	dispatchedAt?: string;
+	runId?: number;
 }
 
 export interface Backport extends BackportRule {
@@ -40,8 +42,12 @@ async function checkOrigin(clone: string, repo: string): Promise<void> {
 
 export async function checkBackport(clone: string, repo: string, rule: BackportRule): Promise<void> {
 	await checkOrigin(clone, repo);
-	await git(clone, ['ls-remote', '--exit-code', 'origin', headRef(rule.branch)]);
-	await gh(['api', '-X', 'GET', `repos/${repo}/contents/.github/workflows/${rule.workflow}`, '-f', `ref=${rule.branch}`, '--silent']);
+	const [, , state] = await Promise.all([
+		git(clone, ['ls-remote', '--exit-code', 'origin', headRef(rule.branch)]),
+		gh(['api', '-X', 'GET', `repos/${repo}/contents/.github/workflows/${rule.workflow}`, '-f', `ref=${rule.branch}`, '--silent']),
+		gh(['api', `repos/${repo}/actions/workflows/${rule.workflow}`, '--jq', '.state']),
+	]);
+	if (state.trim() !== 'active') throw new Error(`The GitHub Actions workflow ${rule.workflow} is not active`);
 }
 
 async function fetchCommit(clone: string, oid: string): Promise<void> {
@@ -118,6 +124,7 @@ async function prepare(
 }
 
 interface WorkflowRun {
+	id: number;
 	head_sha: string;
 	head_branch: string;
 	event: string;
@@ -126,12 +133,43 @@ interface WorkflowRun {
 	html_url: string;
 }
 
-async function candidateRun(target: Target, branch: string, oid: string): Promise<WorkflowRun | undefined> {
+const DISPATCH_EVENT = 'workflow_dispatch';
+const DISPATCH_GRACE_MS = 3 * 60_000;
+
+async function candidateRun(target: Target, branch: string, candidate: Candidate): Promise<WorkflowRun | undefined> {
+	if (candidate.runId) {
+		const run = JSON.parse(await gh(['api', `repos/${target.repo}/actions/runs/${candidate.runId}`])) as WorkflowRun;
+		if (run.head_sha !== candidate.oid || run.head_branch !== branch || run.event !== DISPATCH_EVENT) {
+			throw new Error(`The dispatched workflow ran on a different commit or branch than ${branch}`);
+		}
+		return run;
+	}
+	// Recover a dispatch that GitHub accepted before its response reached this process.
 	const { workflow_runs } = JSON.parse(await gh([
 		'api', '-X', 'GET', `repos/${target.repo}/actions/workflows/${target.backport.workflow}/runs`,
-		'-f', `branch=${branch}`, '-f', `head_sha=${oid}`, '-f', 'event=push', '-f', 'per_page=10',
+		'-f', `branch=${branch}`, '-f', `head_sha=${candidate.oid}`, '-f', `event=${DISPATCH_EVENT}`, '-f', 'per_page=10',
 	])) as { workflow_runs: WorkflowRun[] };
-	return workflow_runs.find((run) => run.head_sha === oid && run.head_branch === branch && run.event === 'push');
+	return workflow_runs.find((run) => run.head_sha === candidate.oid && run.head_branch === branch && run.event === DISPATCH_EVENT);
+}
+
+async function dispatchCandidate(target: Target, branch: string, candidate: Candidate, save: () => void): Promise<Result> {
+	const workflow = target.backport.workflow;
+	if (candidate.dispatchedAt && Date.now() - Date.parse(candidate.dispatchedAt) < DISPATCH_GRACE_MS) {
+		return { done: false, status: `waiting for ${workflow} on ${branch}`, runUrl: target.backport.runUrl };
+	}
+	candidate.dispatchedAt = new Date().toISOString();
+	save();
+	const result = await gh([
+		'api', '-X', 'POST', `repos/${target.repo}/actions/workflows/${workflow}/dispatches`,
+		'-H', 'X-GitHub-Api-Version: 2026-03-10', '-f', `ref=${branch}`,
+	]);
+	const dispatch = result.trim() ? JSON.parse(result) as { workflow_run_id: number; html_url: string } : undefined;
+	if (dispatch) {
+		candidate.runId = dispatch.workflow_run_id;
+		target.backport.runUrl = dispatch.html_url;
+		save();
+	}
+	return { done: false, status: `started ${workflow} on ${branch}`, runUrl: dispatch?.html_url };
 }
 
 export async function advanceBackport(clone: string, target: Target, save: () => void, resume: boolean): Promise<Result> {
@@ -174,11 +212,15 @@ export async function advanceBackport(clone: string, target: Target, save: () =>
 	const remote = (await git(clone, ['ls-remote', 'origin', ref])).split(/\s+/)[0];
 	if (!remote) {
 		await git(clone, ['push', `--force-with-lease=${ref}:`, 'origin', `${candidate.oid}:${ref}`]);
-		return { done: false, status: `waiting for ${state.workflow} on ${branch}` };
+	} else if (remote !== candidate.oid) {
+		throw new Error(`The temporary branch ${branch} was updated outside gh wpr`);
 	}
-	if (remote !== candidate.oid) throw new Error(`The temporary branch ${branch} was updated outside gh wpr`);
-	const run = await candidateRun(target, branch, candidate.oid);
-	if (!run) return { done: false, status: `waiting for ${state.workflow} on ${branch}` };
+	const run = await candidateRun(target, branch, candidate);
+	if (!run) return dispatchCandidate(target, branch, candidate, save);
+	if (!candidate.runId) {
+		candidate.runId = run.id;
+		save();
+	}
 	if (run.status !== 'completed') return { done: false, status: `${state.workflow} is running`, runUrl: run.html_url };
 	if (run.conclusion !== 'success') {
 		return { done: false, status: `${state.workflow} finished with ${run.conclusion}; rerun it in GitHub Actions to resume`, runUrl: run.html_url };

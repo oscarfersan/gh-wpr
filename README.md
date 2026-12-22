@@ -210,27 +210,27 @@ select; commit: text or URL) and that every status in `statusByBase` is an optio
 
 ### Finish one PR in two branches
 
-This feature is off by default. To enable it, add `backportByBase` under `finish` in the repository’s
-`.github/wpr.json` on its default branch. For example, in `Webel-Technologies/webel_backend`:
+This feature is off by default. To enable it on your machine, add a rule under `backportByRepo` in
+`~/.config/gh-wpr/config.json`. The branch names and workflow are specific to the repository:
 
 ```json
 {
-  "finish": {
-    "backportByBase": {
-      "development": { "branch": "development_v3", "workflow": "test-dev.yml" }
+  "backportByRepo": {
+    "owner/repo": {
+      "development": { "branch": "development_v3", "workflow": "tests.yml" }
     }
   }
 }
 ```
 
-To enable it only on your machine, add the same rule under `backportByRepo` in
-`~/.config/gh-wpr/config.json`:
+For repositories that already share settings through `.github/wpr.json`, the team can set the same
+rule under `finish.backportByBase`:
 
 ```json
 {
-  "backportByRepo": {
-    "Webel-Technologies/webel_backend": {
-      "development": { "branch": "development_v3", "workflow": "test-dev.yml" }
+  "finish": {
+    "backportByBase": {
+      "development": { "branch": "development_v3", "workflow": "tests.yml" }
     }
   }
 }
@@ -251,11 +251,12 @@ immediately and `gh wpr finish <pr> --dry-run` to preview the destinations.
   unchanged, Finish marks that destination complete. This requires `finish.mergeMethod` to be `merge`,
   a clone with `origin` pointing to the GitHub repository, and permission to push to the destination.
   GitHub’s branch rules still apply.
-- Enable a `push` trigger for `wpr/finish/**` in the configured Actions workflow and make that workflow
-  available on the destination branch before enabling the rule. Finish waits for a successful run
-  of that workflow on the exact candidate commit, even if `finish.waitForCi` is off. If the destination
-  advances, Finish reapplies the change on the new tip and tests the resulting commit. The
-  extension updates the destination by fast-forward and removes the temporary CI branch.
+- Configure an existing GitHub Actions workflow that supports `workflow_dispatch` with its default inputs
+  and is present on the default and destination branches. Finish dispatches it against the temporary
+  branch and waits for success on the exact candidate commit, even if `finish.waitForCi` is off.
+  Repositories with a suitable workflow can use their existing files and triggers. If the destination
+  advances, Finish reapplies the change on the new tip and tests the resulting commit. The extension
+  updates the destination by fast-forward and removes the temporary CI branch.
 - SwiftBar and `gh wpr tick` continue the local queue after the original PR closes. If CI fails, rerun it
   from the CI link. If applying the change conflicts, resolve it in the displayed worktree, review the
   result, run `git cherry-pick --continue`, and run `gh wpr finish <original-pr>` again. The extension
