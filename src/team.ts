@@ -13,7 +13,7 @@ export const TEAM_FILE = '.github/wpr.json';
 export const TEAM_KEYS = ['team', 'ignoreChecks', 'coderabbit', 'codex', 'notion', 'nudge', 'labels', 'finish', 'issues', 'tracker'] as const;
 
 /** Settings that belong to one person (paths, preferences, secrets) and never go in the team file. */
-export const PERSONAL_KEYS = ['repos', 'localPaths', 'notify', 'claude', 'fullRefreshMinutes'] as const;
+export const PERSONAL_KEYS = ['repos', 'localPaths', 'notify', 'claude', 'fullRefreshMinutes', 'backportByRepo'] as const;
 
 /** How often the team file is fetched again; a fetch that fails keeps the last copy. */
 export const TEAM_TTL_MINUTES = 60;

@@ -69,7 +69,17 @@ export async function tick(config: Config, options: { dryRun: boolean; quiet: bo
 		for (const line of (await runFinishQueue(config, options)).lines) console.log(line);
 	}
 	if (readQueue().length === 0) {
-		if (!options.quiet) console.log(color.dim('Queue is empty.'));
+		if (!options.quiet) {
+			const finishing = readFinishQueue();
+			if (finishing.length === 0) console.log(color.dim('Queue is empty.'));
+			for (const entry of finishing) {
+				if (entry.backport?.mergeCommit) {
+					console.log(color.dim(`${entry.repo}#${entry.number}: ${entry.baseRef} merged · ${entry.backport.branch} pending (${entry.backport.status ?? 'awaiting validation'})`));
+				} else {
+					console.log(color.dim(`${entry.repo}#${entry.number}: waiting to merge into ${entry.baseRef}`));
+				}
+			}
+		}
 		return;
 	}
 	const snapshot = await loadSnapshot(config);

@@ -1,8 +1,10 @@
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { expandHome } from '../checkouts.ts';
+import { backportFor } from '../config.ts';
 import type { Config } from '../config.ts';
-import { decideFinish, readFinishQueue, upsertFinish, writeFinishQueue } from '../finish/queue.ts';
+import { advanceBackport, checkBackport } from '../finish/backport.ts';
+import { decideFinish, readFinishQueue, upsertFinish, withFinishLock, writeFinishQueue } from '../finish/queue.ts';
 import type { FinishEntry } from '../finish/queue.ts';
 import { KEYCHAIN, notionToken, TOKEN_ENV, updateCard } from '../finish/notion.ts';
 import type { CardResult } from '../finish/notion.ts';
@@ -144,21 +146,27 @@ export function describeLocalDelete(result: LocalDelete, branch: string): string
 	}
 }
 
-/** Merges a queued PR, deletes its branch (on origin and in the local clone), updates its card and closes its issues. */
-async function mergeEntry(config: Config, entry: FinishEntry, open: PullRequest[], dryRun: boolean): Promise<{ lines: string[]; commit: string | null }> {
-	const lines: string[] = [];
-	if (dryRun) {
-		lines.push(`${color.yellow('○')} Would merge ${label(entry)} (${config.finish.mergeMethod})`);
-		lines.push(await cardStep(config, entry, entry.headOid, { dryRun }));
-		lines.push(...(await issueStep(config, entry, entry.headOid, open, true)));
-		return { lines, commit: null };
+async function previewFinish(config: Config, entry: FinishEntry, open: PullRequest[]): Promise<string[]> {
+	const lines = [`${color.yellow('○')} Would merge ${label(entry)} into ${entry.baseRef} (${entry.backport ? 'merge' : config.finish.mergeMethod})`];
+	if (entry.backport) {
+		lines.push(`${color.yellow('○')} Would apply the merge's changes to ${entry.backport.branch}, run ${entry.backport.workflow}, and push the tested commit`);
 	}
+	lines.push(await cardStep(config, entry, entry.headOid, { dryRun: true }));
+	lines.push(...(await issueStep(config, entry, entry.headOid, open, true)));
+	return lines;
+}
+
+async function mergeEntry(config: Config, entry: FinishEntry): Promise<string> {
+	const method = entry.backport ? 'merge' : config.finish.mergeMethod;
 	const message =
-		config.finish.mergeMethod === 'merge' ? ['-f', `commit_title=${mergeCommitTitle(entry)}`, '-f', 'commit_message='] : [];
-	const commit = (
-		await gh(['api', '-X', 'PUT', `repos/${entry.repo}/pulls/${entry.number}/merge`, '-f', `merge_method=${config.finish.mergeMethod}`, ...message, '-f', `sha=${entry.headOid}`, '--jq', '.sha'])
+		method === 'merge' ? ['-f', `commit_title=${mergeCommitTitle(entry)}`, '-f', 'commit_message='] : [];
+	return (
+		await gh(['api', '-X', 'PUT', `repos/${entry.repo}/pulls/${entry.number}/merge`, '-f', `merge_method=${method}`, ...message, '-f', `sha=${entry.headOid}`, '--jq', '.sha'])
 	).trim();
-	lines.push(`${color.green('✓')} Merged ${label(entry)} into ${entry.baseRef} as ${short(commit)}`);
+}
+
+async function cleanupBranch(config: Config, entry: FinishEntry): Promise<string[]> {
+	const lines: string[] = [];
 	if (config.finish.deleteBranch && !entry.isCrossRepository) {
 		try {
 			await gh(['api', '-X', 'DELETE', `repos/${entry.repo}/git/refs/heads/${entry.headRef}`, '--silent']);
@@ -176,9 +184,7 @@ async function mergeEntry(config: Config, entry: FinishEntry, open: PullRequest[
 			}
 		}
 	}
-	lines.push(await cardStep(config, entry, commit, { dryRun }));
-	lines.push(...(await issueStep(config, entry, commit, open, false)));
-	return { lines, commit };
+	return lines;
 }
 
 export interface FinishRun {
@@ -188,49 +194,111 @@ export interface FinishRun {
 
 /** Merges the queued PRs whose CI passed. Runs on every tick. */
 export async function runFinishQueue(config: Config, options: { dryRun: boolean }): Promise<FinishRun> {
+	return await withFinishLock(() => runQueue(config, options)) ?? { lines: [], notices: [] };
+}
+
+async function runQueue(config: Config, options: { dryRun: boolean; resume?: string }): Promise<FinishRun> {
 	const entries = readFinishQueue();
 	if (entries.length === 0) return { lines: [], notices: [] };
 	const snapshot = await loadSnapshot(config, { fresh: entries.map(prKey) });
 	const byKey = new Map(snapshot.prs.map((pr) => [prKey(pr), pr]));
-	const kept: FinishEntry[] = [];
+	const finished = new Set<FinishEntry>();
+	const save = () => writeFinishQueue(entries.filter((entry) => !finished.has(entry)));
 	const lines: string[] = [];
 	const notices: Notice[] = [];
 	const now = new Date();
 
 	for (const entry of entries) {
+		if (options.resume && prKey(entry) !== options.resume) continue;
 		const pr = byKey.get(prKey(entry));
-		if (!pr) {
-			// Merged by hand while it waited: still update the card and close the issues.
-			const merged = await readPr(entry.repo, entry.number).then((p) => p.mergeCommit, () => null);
-			if (merged) {
-				const steps = [await cardStep(config, entry, merged, options), ...(await issueStep(config, entry, merged, snapshot.prs, options.dryRun))];
-				lines.push(`${color.green('✓')} ${label(entry)} was merged on GitHub`, ...steps);
-				notices.push({ title: `Merged #${entry.number}`, body: steps.join(' · ').replace(/\x1b\[[0-9;]*m/g, ''), url: entry.url });
-			} else lines.push(color.dim(`− ${label(entry)}: dropped (closed)`));
-			continue;
-		}
-		const decision = decideFinish(entry, pr, config, now);
-		if (decision.decision === 'keep') {
-			kept.push(entry);
-			continue;
-		}
-		if (decision.decision === 'drop') {
-			lines.push(`${color.yellow('!')} ${label(entry)}: not merged, ${decision.why}`);
-			notices.push({ title: `Not merged: #${entry.number}`, body: decision.why, url: entry.url });
-			continue;
-		}
+		const backport = entry.backport;
+		let commit = backport?.mergeCommit;
+		const steps: string[] = [];
 		try {
-			const result = await mergeEntry(config, entry, snapshot.prs, options.dryRun);
-			lines.push(...result.lines);
-			if (options.dryRun) kept.push(entry);
-			else notices.push({ title: `Merged #${entry.number}`, body: result.lines.slice(1).join(' · ').replace(/\x1b\[[0-9;]*m/g, ''), url: entry.url });
+			if (!commit && !pr) {
+				const merged = await readPr(entry.repo, entry.number);
+				if (merged.state === 'open' && backport && !merged.mergeCommit) continue;
+				if (!merged.mergeCommit || (backport && merged.baseRef !== entry.baseRef)) {
+					lines.push(color.dim(`− ${label(entry)}: dropped (closed or merged into a different branch)`));
+					finished.add(entry);
+					continue;
+				}
+				commit = merged.mergeCommit;
+				steps.push(`${color.green('✓')} ${label(entry)} was merged on GitHub`);
+			} else if (!commit) {
+				const decision = decideFinish(entry, pr, config, now);
+				if (decision.decision === 'keep') continue;
+				if (decision.decision === 'drop') {
+					lines.push(`${color.yellow('!')} ${label(entry)}: not merged, ${decision.why}`);
+					notices.push({ title: `Not merged: #${entry.number}`, body: decision.why, url: entry.url });
+					finished.add(entry);
+					continue;
+				}
+				if (options.dryRun) {
+					lines.push(...(await previewFinish(config, entry, snapshot.prs)));
+					continue;
+				}
+				const mergedCommit = await mergeEntry(config, entry);
+				if (backport) {
+					const merged = await readPr(entry.repo, entry.number);
+					if (merged.mergeCommit !== mergedCommit) throw new FinishError('Waiting for GitHub to confirm the merged commit');
+					if (merged.baseRef !== entry.baseRef) {
+						lines.push(`${color.yellow('!')} ${label(entry)} was merged into ${merged.baseRef} after its base changed`);
+						finished.add(entry);
+						continue;
+					}
+					backport.mergeCommit = mergedCommit;
+					save();
+				}
+				commit = mergedCommit;
+				steps.push(`${color.green('✓')} Merged ${label(entry)} into ${entry.baseRef} as ${short(commit)}`, ...(await cleanupBranch(config, entry)));
+			}
+			if (backport) {
+				if (options.dryRun) {
+					lines.push(`${label(entry)} merged into ${entry.baseRef}; ${backport.branch} pending (${backport.status ?? 'awaiting validation'})`);
+					continue;
+				}
+				backport.mergeCommit = commit;
+				save();
+				const clone = cloneFor(config, entry.repo);
+				if (!clone) throw new FinishError(`No local clone of ${entry.repo}; set "localPaths" to resume`);
+				const result = await advanceBackport(clone, { ...entry, backport }, save, Boolean(options.resume));
+				if (!result.done) {
+					const changed = backport.status !== result.status;
+					backport.status = result.status;
+					backport.runUrl = result.runUrl;
+					if (changed || options.resume) {
+						const body = `${entry.baseRef} merged · ${backport.branch} pending: ${result.status}`;
+						lines.push(...steps, `${label(entry)}: ${body}`);
+						if (changed) notices.push({ title: `Finish pending: #${entry.number}`, body, url: result.runUrl ?? entry.url });
+					}
+					continue;
+				}
+				steps.push(`${color.green('✓')} ${backport.branch}: ${result.status}`);
+			}
+			steps.push(await cardStep(config, entry, commit, { ...options, onlyMissing: !!backport }));
+			steps.push(...(await issueStep(config, entry, commit, snapshot.prs, options.dryRun)));
+			lines.push(...steps);
+			finished.add(entry);
+			if (!options.dryRun) {
+				notices.push({ title: `Merged #${entry.number}`, body: steps.join(' · ').replace(/\x1b\[[0-9;]*m/g, ''), url: entry.url });
+			}
 		} catch (error) {
 			const message = (error as Error).message.split('\n')[0];
-			lines.push(`${color.red('✗')} ${label(entry)}: merge failed: ${message}`);
-			notices.push({ title: `Merge failed: #${entry.number}`, body: message, url: entry.url });
+			if (backport && commit && !options.dryRun) {
+				const changed = backport.status !== message;
+				backport.status = message;
+				const body = `${entry.baseRef} merged · ${backport.branch} pending: ${message}`;
+				if (changed || options.resume) lines.push(...steps, `${color.yellow('!')} ${label(entry)}: ${body}`);
+				if (changed) notices.push({ title: `Finish pending: #${entry.number}`, body, url: entry.url });
+			} else {
+				lines.push(`${color.red('✗')} ${label(entry)}: merge failed: ${message}`);
+				notices.push({ title: `Merge failed: #${entry.number}`, body: message, url: entry.url });
+				if (!backport) finished.add(entry);
+			}
 		}
 	}
-	if (!options.dryRun) writeFinishQueue(kept);
+	if (!options.dryRun) save();
 	return { lines, notices };
 }
 
@@ -250,13 +318,24 @@ async function findMerged(config: Config, target: string, repo: string | undefin
 	return merged[0] ?? null;
 }
 
-/** A PR that is already merged: only its card and its issues are left. */
 async function finishMerged(config: Config, pr: MergedPr, open: PullRequest[], dryRun: boolean): Promise<number> {
 	const commit = pr.mergeCommit as string;
+	const entries = readFinishQueue();
+	const queued = entries.find((entry) => prKey(entry) === prKey(pr));
 	console.log(`${label(pr)} is already merged into ${pr.baseRef} as ${short(commit)}`);
+	if (queued?.backport && queued.baseRef === pr.baseRef) {
+		if (dryRun) {
+			console.log(`${queued.backport.branch} pending: ${queued.backport.status ?? 'awaiting validation'}`);
+			return 0;
+		}
+		queued.backport.mergeCommit = commit;
+		writeFinishQueue(entries);
+		for (const line of (await runQueue(config, { dryRun, resume: prKey(pr) })).lines) console.log(line);
+		return 0;
+	}
 	console.log(await cardStep(config, pr, commit, { dryRun, onlyMissing: true }));
 	for (const line of await issueStep(config, pr, commit, open, dryRun)) console.log(line);
-	if (!dryRun) writeFinishQueue(readFinishQueue().filter((e) => prKey(e) !== prKey(pr)));
+	if (!dryRun) writeFinishQueue(entries.filter((e) => prKey(e) !== prKey(pr)));
 	return 0;
 }
 
@@ -265,6 +344,12 @@ async function finishMerged(config: Config, pr: MergedPr, open: PullRequest[], d
  * with a lease, then merges it once CI passes, updates its card and closes its issues.
  */
 export async function finish(config: Config, target: string, repo: string | undefined, options: { dryRun: boolean; claude: boolean }): Promise<number> {
+	const result = await withFinishLock(() => startFinish(config, target, repo, options));
+	if (result === undefined) throw new FinishError('Finish is already processing the queue. Try again after it completes.');
+	return result;
+}
+
+async function startFinish(config: Config, target: string, repo: string | undefined, options: { dryRun: boolean; claude: boolean }): Promise<number> {
 	const snapshot = await loadSnapshot(config);
 	let found: PullRequest;
 	try {
@@ -286,7 +371,7 @@ export async function finish(config: Config, target: string, repo: string | unde
 		// After our own push the bots' approvals are on the old commit, so do not check them again.
 		const decision = decideFinish(queued, pr, config, new Date());
 		console.log(`${label(pr)} is already being finished: ${decision.why}`);
-		if (decision.decision !== 'keep') for (const line of (await runFinishQueue(config, { dryRun: options.dryRun })).lines) console.log(line);
+		if (decision.decision !== 'keep') for (const line of (await runQueue(config, { dryRun: options.dryRun, resume: prKey(pr) })).lines) console.log(line);
 		return 0;
 	}
 	const a = assess(pr, config, fresh.viewer, new Date());
@@ -301,7 +386,18 @@ export async function finish(config: Config, target: string, repo: string | unde
 		throw new FinishError(`The card could not be updated: no Notion token. Run "gh wpr auth notion" or set ${TOKEN_ENV}.`);
 	}
 
-	console.log(`Finishing ${label(pr)} ${color.dim(`${pr.headRef} → ${pr.baseRef}`)}`);
+	const backport = backportFor(config, pr);
+	if (backport) {
+		if (config.finish.mergeMethod !== 'merge') throw new FinishError('Two-branch Finish requires "finish.mergeMethod": "merge"');
+		if (pr.headRef === backport.branch) throw new FinishError('The PR head is the configured second destination; Finish would rebase that destination');
+		try {
+			await checkBackport(clone, pr.repo, backport);
+		} catch (error) {
+			throw new FinishError(`Could not prepare ${backport.branch}: ${(error as Error).message}`);
+		}
+	}
+	const destinations = backport ? `${pr.baseRef} + ${backport.branch}` : pr.baseRef;
+	console.log(`Finishing ${label(pr)} ${color.dim(`${pr.headRef} → ${destinations}`)}`);
 	if (ready.skipping.length > 0) console.log(color.yellow(`! Going ahead without the optional reviews: ${describeSkipped(ready.skipping)}`));
 	await warnUnmentioned(config, { repo: pr.repo, number: pr.number, headRef: pr.headRef });
 	const rebase = await rebaseOntoBase(clone, { repo: pr.repo, number: pr.number, baseRef: pr.baseRef, headRef: pr.headRef, headOid: pr.headOid }, { dryRun: options.dryRun });
@@ -348,17 +444,18 @@ export async function finish(config: Config, target: string, repo: string | unde
 		isCrossRepository: false,
 		pushed,
 		createdAt: new Date().toISOString(),
+		...(backport ? { backport: { ...backport } } : {}),
 	};
 	if (options.dryRun) {
 		console.log(color.dim(config.finish.waitForCi ? 'Then, once CI passes:' : 'Then:'));
-		console.log((await mergeEntry(config, entry, fresh.prs, true)).lines.join('\n'));
+		console.log((await previewFinish(config, entry, fresh.prs)).join('\n'));
 		return 0;
 	}
 	writeFinishQueue(upsertFinish(readFinishQueue(), entry));
-	const run = await runFinishQueue(config, { dryRun: false });
+	const run = await runQueue(config, { dryRun: false, resume: prKey(entry) });
 	for (const line of run.lines) console.log(line);
-	if (readFinishQueue().some((e) => prKey(e) === prKey(entry))) {
-		console.log(color.dim(`Waiting for CI; the menu bar (or "gh wpr tick") merges it when it passes.`));
+	if (readFinishQueue().some((e) => prKey(e) === prKey(entry) && !e.backport?.mergeCommit)) {
+		console.log(color.dim(`Finish is queued; the menu bar (or "gh wpr tick") checks its progress.`));
 	}
 	return 0;
 }

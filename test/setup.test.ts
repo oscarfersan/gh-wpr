@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { findCheckouts, repoFromRemote, tildify } from '../src/checkouts.ts';
-import { buildConfig } from '../src/config.ts';
+import { backportFor, buildConfig } from '../src/config.ts';
 import { localChecks, onPath, setupIssues } from '../src/doctor.ts';
 import { renderMenu } from '../src/swiftbar.ts';
 import { combineTeamFiles, layer, parseTeamFile, TeamFileError } from '../src/team.ts';
@@ -57,6 +57,41 @@ describe('combineTeamFiles', () => {
 });
 
 describe('buildConfig', () => {
+	it('allows enabling or disabling two-branch Finish for a repository on just this machine', () => {
+		const rule = { branch: 'development_v3', workflow: 'test-dev.yml' };
+		const repos = ['acme/api', 'acme/web'];
+		const personal = { repos, backportByRepo: { 'Acme/API': { development: rule }, 'acme/web': {} } };
+		const { config: loaded } = buildConfig(personal, [
+			null,
+			found('acme/web', { finish: { backportByBase: { development: rule } } }),
+		], repos);
+		assert.deepEqual(backportFor(loaded, { repo: 'acme/api', baseRef: 'development' }), rule);
+		assert.equal(backportFor(loaded, { repo: 'acme/web', baseRef: 'development' }), undefined);
+		assert.throws(() => parseTeamFile({ backportByRepo: personal.backportByRepo }), /personal setting/);
+	});
+
+	it('scopes two-branch Finish to the exact base in the repository that opted in', () => {
+		const rule = { branch: 'development_v3', workflow: 'test-dev.yml' };
+		const repos = ['acme/web', 'acme/api'];
+		const { config: loaded } = buildConfig({ repos }, [
+			found('acme/web', {}),
+			found('acme/api', { finish: { backportByBase: { development: rule } } }),
+		], repos);
+		assert.deepEqual(backportFor(loaded, { repo: 'Acme/API', baseRef: 'development' }), rule);
+		assert.equal(backportFor(loaded, { repo: 'acme/api', baseRef: 'development_v3' }), undefined);
+		assert.equal(backportFor(loaded, { repo: 'acme/web', baseRef: 'development' }), undefined);
+		assert.equal(backportFor(config, { repo: 'acme/api', baseRef: 'development' }), undefined);
+	});
+
+	it('reports malformed or self-referencing branch rules without enabling them', () => {
+		const repos = ['acme/api'];
+		const { config: loaded, teamFiles } = buildConfig({ repos }, [
+			found('acme/api', { finish: { backportByBase: { development: { branch: 'development', workflow: 'test-dev.yml' } } } }),
+		], repos);
+		assert.equal(teamFiles[0].status, 'invalid');
+		assert.equal(backportFor(loaded, { repo: 'acme/api', baseRef: 'development' }), undefined);
+	});
+
 	it('puts personal settings on top of the team file', () => {
 		const { config: c, teamFiles } = buildConfig(
 			{ repos: ['acme/api'], coderabbit: { stuckAfterMinutes: 60 } },

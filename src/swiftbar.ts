@@ -6,7 +6,9 @@ import { codexMarkedOptional } from './commands/edit.ts';
 import { nudgeTargets } from './commands/nudge.ts';
 import { GROUP_TITLE } from './format.ts';
 import { issueName, issueUrl } from './finish/issues.ts';
+import { backportFor } from './config.ts';
 import type { Config } from './config.ts';
+import type { FinishEntry } from './finish/queue.ts';
 import type { Assessment, Group } from './turn.ts';
 import { GROUP_ORDER, openerName } from './turn.ts';
 import { formatAgo, formatClock, short } from './util.ts';
@@ -31,7 +33,7 @@ export interface MenuContext {
 	/** `claude.command` can be run; when it cannot, the Claude Code action is hidden. */
 	claudeAvailable?: boolean;
 	/** PRs being finished (rebased and waiting for CI before the merge). */
-	finishing?: { repo: string; number: number }[];
+	finishing?: (Pick<FinishEntry, 'repo' | 'number'> & Partial<Pick<FinishEntry, 'baseRef' | 'backport' | 'url'>>)[];
 	/** Repos with a local clone, where "Finish" can rebase. */
 	finishRepos?: string[];
 }
@@ -217,9 +219,12 @@ function prItem(a: Assessment, ctx: MenuContext): string[] {
 	} else if (a.mine && ctx.finishRepos?.some((r) => r.toLowerCase() === a.pr.repo.toLowerCase())) {
 		const ready = finishReadiness(a.approvals, a.pr.isDraft, ctx.config);
 		if (ready.ok) {
-			const title = ready.skipping.length > 0 ? `Finish ${shortSkipped(ready.skipping)}` : 'Finish: rebase, merge and update the card';
+			const backport = backportFor(ctx.config, a.pr);
+			const destinations = backport ? ` into ${a.pr.baseRef} and ${backport.branch}` : '';
+			const title = destinations ? `Finish${destinations}` :
+				ready.skipping.length > 0 ? `Finish ${shortSkipped(ready.skipping)}` : 'Finish: rebase, merge and update the card';
 			const closing = ctx.config.issues.closeOnMerge && closes.length > 0 ? `, then close ${closes.map((r) => issueName(r, a.pr.repo)).join(', ')}` : '';
-			const tooltip = `Rebase, merge when CI passes and update the card${closing}${ready.skipping.length ? `. ${describeSkipped(ready.skipping)}` : ''}`;
+			const tooltip = `Rebase, merge${destinations} when CI passes and update the card${closing}${ready.skipping.length ? `. ${describeSkipped(ready.skipping)}` : ''}`;
 			lines.push(`--${menuText(title, 80)} | sfimage=checkmark.seal tooltip=${quote(menuText(tooltip, 160))} ${action(ctx, ['finish', ref], { terminal: true })}`);
 		}
 	}
@@ -252,6 +257,16 @@ export function renderMenu(items: Assessment[], ctx: MenuContext): string {
 		out.push('---');
 	}
 	if (items.length === 0) out.push('No open pull requests | size=12', '---');
+
+	for (const entry of ctx.finishing ?? []) {
+		if (!entry.backport?.mergeCommit) continue;
+		const ref = `${entry.repo}#${entry.number}`;
+		const label = `${ref}: ${entry.baseRef} merged · ${entry.backport.branch} pending`;
+		out.push(`${menuText(label, 100)} | sfimage=hourglass tooltip=${quote(menuText(entry.backport.status ?? 'Awaiting validation', 300))}`);
+		out.push(`--Resume Finish | ${action(ctx, ['finish', ref], { terminal: true })}`);
+		if (entry.backport.runUrl) out.push(`--Open CI run | href=${entry.backport.runUrl}`);
+		if (entry.url) out.push(`--Open original PR | href=${entry.url}`);
+	}
 
 	const actionableMine = items.filter((a) => a.mine && a.group === 'author' && a.aiActionable).length;
 	if (actionableMine > 0) {

@@ -137,7 +137,7 @@ Settings that are the same for the whole team can be committed to each repositor
 
 | Team: `.github/wpr.json` in the repo                     | Personal: `~/.config/gh-wpr/config.json`      |
 | -------------------------------------------------------- | --------------------------------------------- |
-| `team`, `ignoreChecks`, `coderabbit`, `codex`, `notion`, `nudge`, `labels`, `finish`, `issues`, `tracker` | `repos`, `localPaths`, `notify`, `claude`, `fullRefreshMinutes` |
+| `team`, `ignoreChecks`, `coderabbit`, `codex`, `notion`, `nudge`, `labels`, `finish`, `issues`, `tracker` | `repos`, `localPaths`, `notify`, `claude`, `fullRefreshMinutes`, `backportByRepo` |
 
 - `gh wpr` reads the file from the default branch through the GitHub API, so no clone is needed, and
   fetches it again at most once an hour (`gh wpr doctor` and `gh wpr init` always fetch it).
@@ -177,8 +177,9 @@ changes, or a draft, always blocks it.
    matches, it says so. A queued PR that someone merges on github.com still gets its card updated.
 6. **Close the issues**, if `issues.closeOnMerge` is on (see [Linked issues](#linked-issues)).
 
-On a PR that is already merged, `gh wpr finish <pr>` only does steps 5 and 6. Use it when one of them
-failed, or when the PR was merged by hand. A card that already has the merge commit is left as it is.
+On a PR that is already merged, `gh wpr finish <pr>` resumes any queued second destination or does steps
+5 and 6. Use it when a step failed or when the PR was merged by hand. A card that already has the merge
+commit is left as it is.
 
 ```json
 "finish": { "mergeMethod": "merge", "deleteBranch": true, "waitForCi": true, "requireBots": false },
@@ -206,6 +207,63 @@ personal and never goes in a file:
 
 `gh wpr doctor` checks that the properties exist, have a usable type (PR: URL or text; status: status or
 select; commit: text or URL) and that every status in `statusByBase` is an option.
+
+### Finish one PR in two branches
+
+This feature is off by default. To enable it, add `backportByBase` under `finish` in the repository’s
+`.github/wpr.json` on its default branch. For example, in `Webel-Technologies/webel_backend`:
+
+```json
+{
+  "finish": {
+    "backportByBase": {
+      "development": { "branch": "development_v3", "workflow": "test-dev.yml" }
+    }
+  }
+}
+```
+
+To enable it only on your machine, add the same rule under `backportByRepo` in
+`~/.config/gh-wpr/config.json`:
+
+```json
+{
+  "backportByRepo": {
+    "Webel-Technologies/webel_backend": {
+      "development": { "branch": "development_v3", "workflow": "test-dev.yml" }
+    }
+  }
+}
+```
+
+The personal entry replaces the team’s rules for that repository. Use an empty object for the
+repository to disable its team rules on your machine.
+
+Both CLI and SwiftBar use the rule for the original PR’s base. A PR targeting `development` finishes
+in `development` and `development_v3`. A PR already targeting `development_v3` finishes there only.
+Each rule belongs to the repository that defines it. Remove the rule to disable it for future finishes.
+Queued finishes keep the destinations they started with. Run `gh wpr doctor` to refresh team settings
+immediately and `gh wpr finish <pr> --dry-run` to preview the destinations.
+
+- Finish merges the original PR with a merge commit and applies its changes relative to the first
+  parent on top of the second branch. It publishes the result on a temporary `wpr/finish/**` branch, with
+  the original merge commit used as the source. If applying the change leaves the destination
+  unchanged, Finish marks that destination complete. This requires `finish.mergeMethod` to be `merge`,
+  a clone with `origin` pointing to the GitHub repository, and permission to push to the destination.
+  GitHub’s branch rules still apply.
+- Enable a `push` trigger for `wpr/finish/**` in the configured Actions workflow and make that workflow
+  available on the destination branch before enabling the rule. Finish waits for a successful run
+  of that workflow on the exact candidate commit, even if `finish.waitForCi` is off. If the destination
+  advances, Finish reapplies the change on the new tip and tests the resulting commit. The
+  extension updates the destination by fast-forward and removes the temporary CI branch.
+- SwiftBar and `gh wpr tick` continue the local queue after the original PR closes. If CI fails, rerun it
+  from the CI link. If applying the change conflicts, resolve it in the displayed worktree, review the
+  result, run `git cherry-pick --continue`, and run `gh wpr finish <original-pr>` again. The extension
+  updates Notion and closes linked issues after both destinations are complete. If GitHub automatically
+  closes issues on merge into the default branch, GitHub still does so at the primary merge.
+
+The rule applies to PRs started with Finish. Start Finish before merging if you want it to queue the
+second destination.
 
 ### Linked issues
 

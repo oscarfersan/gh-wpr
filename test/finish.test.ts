@@ -149,6 +149,14 @@ describe('renderMenu Finish', () => {
 		assert.match(out, /Finishing: merges when CI passes/);
 		assert.doesNotMatch(out, /Finish: rebase/);
 	});
+	it('shows the second destination after the original PR disappears from the open list', () => {
+		const out = renderMenu([], { ...ctx, finishing: [{
+			repo: 'acme/api', number: 42, baseRef: 'development',
+			backport: { branch: 'development_v3', workflow: 'test-dev.yml', mergeCommit: HEAD, status: 'failed CI' },
+		}] });
+		assert.match(out, /development merged · development_v3 pending/);
+		assert.match(out, /Resume Finish .*param3="acme\/api#42"/);
+	});
 });
 
 describe('rebaseOntoBase', () => {

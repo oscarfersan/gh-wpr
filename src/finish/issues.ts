@@ -52,15 +52,16 @@ export interface MergedPr {
 }
 
 /** Reads the PR as it is now: its description may have changed while it waited for CI. */
-export async function readPr(repo: string, number: number): Promise<MergedPr> {
+export async function readPr(repo: string, number: number): Promise<MergedPr & { state: 'open' | 'closed' }> {
 	const raw = JSON.parse(await gh(['api', `repos/${repo}/pulls/${number}`])) as {
 		html_url: string;
 		body: string | null;
+		state: 'open' | 'closed';
 		merged: boolean;
 		merge_commit_sha: string | null;
 		base: { ref: string };
 	};
-	return { repo, number, url: raw.html_url, baseRef: raw.base.ref, body: raw.body ?? '', mergeCommit: raw.merged ? raw.merge_commit_sha : null };
+	return { repo, number, url: raw.html_url, baseRef: raw.base.ref, state: raw.state, body: raw.body ?? '', mergeCommit: raw.merged ? raw.merge_commit_sha : null };
 }
 
 const inRepo = (repo: string): Record<string, string> => {

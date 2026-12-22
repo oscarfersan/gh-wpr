@@ -55,6 +55,15 @@ export interface LabelsConfig {
 
 export type MergeMethod = 'merge' | 'squash' | 'rebase';
 
+export const BACKPORT_BRANCH_PREFIX = 'wpr/finish/';
+
+export interface BackportRule {
+	branch: string;
+	workflow: string;
+}
+
+type BackportByBase = Record<string, BackportRule>;
+
 export interface FinishConfig {
 	/** How "gh wpr finish" merges once CI passes. */
 	mergeMethod: MergeMethod;
@@ -115,6 +124,7 @@ export interface Config {
 	nudge: NudgeConfig;
 	labels: LabelsConfig;
 	finish: FinishConfig;
+	backportByRepo: Record<string, BackportByBase>;
 	issues: IssuesConfig;
 	tracker: TrackerConfig;
 }
@@ -162,6 +172,7 @@ export const DEFAULTS: Omit<Config, 'repos' | 'team' | 'localPaths'> = {
 		waitForCi: true,
 		requireBots: false,
 	},
+	backportByRepo: {},
 	issues: {
 		closeOnMerge: false,
 		doneStatus: 'Done',
@@ -221,9 +232,47 @@ const MERGE_METHODS: MergeMethod[] = ['merge', 'squash', 'rebase'];
 const TRACKER_KINDS: TrackerKind[] = ['none', 'notion'];
 
 function parseFinish(raw: unknown): FinishConfig {
+	if (isObject(raw) && Object.hasOwn(raw, 'backportByBase')) {
+		throw new ConfigError('"finish.backportByBase" belongs in the repository’s .github/wpr.json');
+	}
 	const finish = merge(DEFAULTS.finish, raw, 'finish');
 	if (!MERGE_METHODS.includes(finish.mergeMethod)) throw new ConfigError(`"finish.mergeMethod" must be one of ${MERGE_METHODS.join(', ')}`);
 	return finish;
+}
+
+function isBranchName(value: unknown): value is string {
+	return typeof value === 'string' && value.length > 0 && value !== '@' && !value.startsWith('-') &&
+		!value.startsWith(BACKPORT_BRANCH_PREFIX) && !value.includes('..') && !value.includes('@{') &&
+		!/[~^:?*\[\]\\\s\x00-\x1f\x7f]/.test(value) && !value.endsWith('.') &&
+		value.split('/').every((part) => part && !part.startsWith('.') && !part.endsWith('.lock'));
+}
+
+function parseBackportRules(raw: unknown, key = 'finish.backportByBase'): BackportByBase {
+	if (!isObject(raw)) throw new ConfigError(`"${key}" must map base branches to { branch, workflow }`);
+	return Object.fromEntries(Object.entries(raw).map(([base, value]) => {
+		if (!isBranchName(base) || !isObject(value) || !isBranchName(value.branch) || value.branch === base) {
+			throw new ConfigError(`"${key}.${base}" needs a different, valid destination branch`);
+		}
+		if (typeof value.workflow !== 'string' || !/^[\w.-]+\.ya?ml$/.test(value.workflow) ||
+			Object.keys(value).some((name) => name !== 'branch' && name !== 'workflow')) {
+			throw new ConfigError(`"${key}.${base}" needs a workflow filename and a destination branch`);
+		}
+		return [base, { branch: value.branch, workflow: value.workflow }];
+	}));
+}
+
+function parseLocalBackports(raw: unknown): Config['backportByRepo'] {
+	if (raw === undefined) return {};
+	if (!isObject(raw)) throw new ConfigError('"backportByRepo" must map "owner/name" to base branch rules');
+	return Object.fromEntries(Object.entries(raw).map(([repo, rules]) => {
+		if (!REPO_RE.test(repo)) throw new ConfigError(`"${repo}" in "backportByRepo" is not a valid "owner/name" repository`);
+		return [repo.toLowerCase(), parseBackportRules(rules, `backportByRepo.${repo}`)];
+	}));
+}
+
+export function backportFor(config: Config, pr: { repo: string; baseRef: string }): BackportRule | undefined {
+	const rules = config.backportByRepo[pr.repo.toLowerCase()];
+	return rules && Object.hasOwn(rules, pr.baseRef) ? rules[pr.baseRef] : undefined;
 }
 
 function parseTracker(raw: unknown): TrackerConfig {
@@ -277,6 +326,7 @@ export function parseConfig(raw: unknown): Config {
 		nudge: parseNudge(raw.nudge),
 		labels: merge(DEFAULTS.labels, raw.labels, 'labels'),
 		finish: parseFinish(raw.finish),
+		backportByRepo: parseLocalBackports(raw.backportByRepo),
 		issues: merge(DEFAULTS.issues, raw.issues, 'issues'),
 		tracker: parseTracker(raw.tracker),
 	};
@@ -327,6 +377,7 @@ function readPersonal(path: string): Record<string, unknown> {
 export function buildConfig(personal: Record<string, unknown>, files: (TeamFile | null)[], repos: string[]): Omit<LoadedConfig, 'path'> {
 	const sources: TeamSource[] = [];
 	const usable: TeamFile[] = [];
+	const backportByRepo: Config['backportByRepo'] = {};
 	repos.forEach((repo, i) => {
 		const file = files[i];
 		if (!file) {
@@ -336,8 +387,17 @@ export function buildConfig(personal: Record<string, unknown>, files: (TeamFile 
 		const source: TeamSource = { repo, status: file.status, error: file.error, fetchError: file.fetchError };
 		if (file.status === 'found' && file.settings) {
 			try {
-				parseConfig({ ...file.settings, repos: [repo] });
-				usable.push(file);
+				const settings = { ...file.settings };
+				const finish = settings.finish;
+				let rules: BackportByBase | undefined;
+				if (isObject(finish) && Object.hasOwn(finish, 'backportByBase')) {
+					const { backportByBase, ...shared } = finish;
+					rules = parseBackportRules(backportByBase);
+					settings.finish = shared;
+				}
+				parseConfig({ ...settings, repos: [repo] });
+				usable.push({ ...file, settings });
+				if (rules) backportByRepo[repo.toLowerCase()] = rules;
 			} catch (error) {
 				source.status = 'invalid';
 				source.error = (error as Error).message;
@@ -346,7 +406,9 @@ export function buildConfig(personal: Record<string, unknown>, files: (TeamFile 
 		sources.push(source);
 	});
 	const team = combineTeamFiles(usable);
-	return { config: parseConfig(layer(team.settings, personal)), teamFiles: sources, conflicts: team.conflicts };
+	const config = parseConfig(layer(team.settings, personal));
+	config.backportByRepo = { ...backportByRepo, ...config.backportByRepo };
+	return { config, teamFiles: sources, conflicts: team.conflicts };
 }
 
 /** Reads the config using the team files already fetched; no network. */
